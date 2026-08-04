@@ -160,11 +160,17 @@ class VisionTranslator:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "ScreenLingo/0.8.0",
+            "User-Agent": "ScreenLingo/0.8.1",
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         return headers
+
+    @staticmethod
+    def _new_pool():
+        if urllib3 is None:
+            return None
+        return urllib3.PoolManager(num_pools=1, maxsize=1)
 
     def _open(self, request: urllib.request.Request):
         if (
@@ -172,17 +178,35 @@ class VisionTranslator:
             and urllib3 is not None
             and self.network_mode == "直连（忽略系统代理）"
         ):
-            if self._pool is None:
-                self._pool = urllib3.PoolManager(num_pools=1, maxsize=1)
-            response = self._pool.request(
-                request.get_method(),
-                request.full_url,
-                body=request.data,
-                headers=dict(request.header_items()),
-                timeout=self.timeout,
-                retries=False,
-            )
-            self.last_route = "直连（连接复用）"
+            response = None
+            for attempt in range(2):
+                if self._pool is None:
+                    self._pool = self._new_pool()
+                try:
+                    response = self._pool.request(
+                        request.get_method(),
+                        request.full_url,
+                        body=request.data,
+                        headers=dict(request.header_items()),
+                        timeout=self.timeout,
+                        retries=False,
+                    )
+                    self.last_route = (
+                        "直连（连接复用）" if attempt == 0 else "直连（已自动重连）"
+                    )
+                    break
+                except (OSError, urllib3.exceptions.HTTPError) as exc:
+                    try:
+                        self._pool.clear()
+                    except Exception:
+                        pass
+                    self._pool = None
+                    if attempt == 1:
+                        raise RuntimeError(
+                            f"API 网络连接失败（已自动重试一次）：{exc}"
+                        ) from exc
+            if response is None:
+                raise RuntimeError("API 网络连接失败（未收到响应）")
             if response.status >= 400:
                 raise urllib.error.HTTPError(
                     request.full_url,
@@ -329,9 +353,9 @@ class VisionTranslator:
                 body = json.loads(response.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")[:500]
-            if exc.code == 400 and "/zen/go/" in self.api_base and self.model != "kimi-k2.5":
+            if exc.code == 400 and "/zen/go/" in self.api_base:
                 raise RuntimeError(
-                    f"模型 {self.model} 拒绝了图片输入。OpenCode Go 画面翻译请优先选择 kimi-k2.5。"
+                    f"模型 {self.model} 拒绝了图片输入。请重新检测连接并选择列表中的视觉模型。"
                 ) from exc
             raise RuntimeError(f"API 请求失败（HTTP {exc.code}）：{detail}") from exc
         except urllib.error.URLError as exc:

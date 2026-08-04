@@ -72,7 +72,7 @@ class AppConfig:
     network_mode: str = "自动（代理失败后直连）"
     proxy_url: str = ""
     source_language: str = "自动检测"
-    target_language: str = "English"
+    target_language: str = "简体中文"
     interval_seconds: float = 0.8
     change_threshold: float = 12.0
     max_image_dimension: int = 1600

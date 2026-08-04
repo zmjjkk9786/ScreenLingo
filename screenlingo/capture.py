@@ -95,7 +95,7 @@ def bgra_to_png(raw: bytes, width: int, height: int) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", header) + _chunk(b"IDAT", zlib.compress(scanlines, 6)) + _chunk(b"IEND", b"")
 
 
-def visual_signature(raw: bytes, width: int, height: int, cols: int = 32, rows: int = 18) -> tuple[int, ...]:
+def visual_signature(raw: bytes, width: int, height: int, cols: int = 64, rows: int = 36) -> tuple[int, ...]:
     values: list[int] = []
     for gy in range(rows):
         y = min(height - 1, int((gy + 0.5) * height / rows))

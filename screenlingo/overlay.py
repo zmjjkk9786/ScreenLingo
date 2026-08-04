@@ -21,6 +21,7 @@ WDA_EXCLUDEFROMCAPTURE = 0x11
 class TranslationOverlay:
     def __init__(self, root: tk.Tk):
         self.window = tk.Toplevel(root)
+        self.window.title("ScreenLingo 字幕")
         self.window.withdraw()
         self.window.overrideredirect(True)
         self.window.configure(bg=TRANSPARENT_COLOR)
@@ -385,24 +386,32 @@ class TranslationOverlay:
 
 
 class GlobalHotkeys:
-    WM_HOTKEY = 0x0312
     WM_MOUSEWHEEL = 0x020A
+    WM_KEYDOWN = 0x0100
+    WM_KEYUP = 0x0101
+    WM_SYSKEYDOWN = 0x0104
+    WM_SYSKEYUP = 0x0105
     WM_QUIT = 0x0012
-    MOD_NOREPEAT = 0x4000
-    MOD_CONTROL = 0x0002
-    MOD_SHIFT = 0x0004
+    WH_KEYBOARD_LL = 13
     WH_MOUSE_LL = 14
 
-    def __init__(self, root: tk.Tk, on_toggle, on_capture, on_move, on_scroll=None):
+    def __init__(
+        self, root: tk.Tk, on_toggle, on_capture, on_move, on_scroll=None,
+        on_registration=None,
+    ):
         self.root = root
         self.on_toggle = on_toggle
         self.on_capture = on_capture
         self.on_move = on_move
         self.on_scroll = on_scroll
+        self.on_registration = on_registration
         self.thread_id = 0
         self._thread = None
         self._mouse_hook = None
         self._mouse_proc = None
+        self._keyboard_hook = None
+        self._keyboard_proc = None
+        self._pressed_hotkeys: set[int] = set()
         self._hook_error = 0
 
     def start(self) -> None:
@@ -416,10 +425,58 @@ class GlobalHotkeys:
         kernel32.GetModuleHandleW.argtypes = (wintypes.LPCWSTR,)
         kernel32.GetModuleHandleW.restype = wintypes.HMODULE
         self.thread_id = kernel32.GetCurrentThreadId()
-        modifiers = self.MOD_NOREPEAT | self.MOD_CONTROL | self.MOD_SHIFT
-        user32.RegisterHotKey(None, 1, modifiers, 0x77)  # Ctrl+Shift+F8
-        user32.RegisterHotKey(None, 2, modifiers, 0x78)  # Ctrl+Shift+F9
-        user32.RegisterHotKey(None, 3, modifiers, 0x79)  # Ctrl+Shift+F10
+        failures: list[tuple[str, int]] = []
+        module = kernel32.GetModuleHandleW(None)
+
+        class KeyboardHookData(ctypes.Structure):
+            _fields_ = (
+                ("vkCode", wintypes.DWORD),
+                ("scanCode", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("extraInfo", ctypes.c_size_t),
+            )
+
+        keyboard_proc_type = ctypes.WINFUNCTYPE(
+            ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
+        )
+        user32.SetWindowsHookExW.argtypes = (
+            ctypes.c_int, ctypes.c_void_p, wintypes.HINSTANCE, wintypes.DWORD
+        )
+        user32.SetWindowsHookExW.restype = wintypes.HHOOK
+        user32.CallNextHookEx.argtypes = (
+            wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
+        )
+        user32.CallNextHookEx.restype = ctypes.c_ssize_t
+        user32.UnhookWindowsHookEx.argtypes = (wintypes.HHOOK,)
+        user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+        callbacks = {0x77: self.on_toggle, 0x78: self.on_capture, 0x79: self.on_move}
+
+        def keyboard_proc(code, message, data_pointer):
+            if code >= 0:
+                data = ctypes.cast(data_pointer, ctypes.POINTER(KeyboardHookData)).contents
+                virtual_key = int(data.vkCode)
+                if virtual_key in callbacks:
+                    if message in (self.WM_KEYDOWN, self.WM_SYSKEYDOWN):
+                        if virtual_key not in self._pressed_hotkeys:
+                            self._pressed_hotkeys.add(virtual_key)
+                            try:
+                                self.root.after(0, callbacks[virtual_key])
+                            except (RuntimeError, tk.TclError):
+                                pass
+                        return 1
+                    if message in (self.WM_KEYUP, self.WM_SYSKEYUP):
+                        self._pressed_hotkeys.discard(virtual_key)
+                        return 1
+            return user32.CallNextHookEx(self._keyboard_hook, code, message, data_pointer)
+
+        self._keyboard_proc = keyboard_proc_type(keyboard_proc)
+        ctypes.set_last_error(0)
+        self._keyboard_hook = user32.SetWindowsHookExW(
+            self.WH_KEYBOARD_LL, self._keyboard_proc, module, 0
+        )
+        if not self._keyboard_hook:
+            failures.append(("F8/F9/F10", ctypes.get_last_error()))
         if self.on_scroll is not None:
             class MouseHookData(ctypes.Structure):
                 _fields_ = (
@@ -433,17 +490,6 @@ class GlobalHotkeys:
             mouse_proc_type = ctypes.WINFUNCTYPE(
                 ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
             )
-            user32.SetWindowsHookExW.argtypes = (
-                ctypes.c_int, mouse_proc_type, wintypes.HINSTANCE, wintypes.DWORD
-            )
-            user32.SetWindowsHookExW.restype = wintypes.HHOOK
-            user32.CallNextHookEx.argtypes = (
-                wintypes.HHOOK, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM
-            )
-            user32.CallNextHookEx.restype = ctypes.c_ssize_t
-            user32.UnhookWindowsHookEx.argtypes = (wintypes.HHOOK,)
-            user32.UnhookWindowsHookEx.restype = wintypes.BOOL
-
             def mouse_proc(code, message, data_pointer):
                 if code >= 0 and message == self.WM_MOUSEWHEEL:
                     data = ctypes.cast(data_pointer, ctypes.POINTER(MouseHookData)).contents
@@ -462,30 +508,28 @@ class GlobalHotkeys:
                 return user32.CallNextHookEx(self._mouse_hook, code, message, data_pointer)
 
             self._mouse_proc = mouse_proc_type(mouse_proc)
-            module = kernel32.GetModuleHandleW(None)
             self._mouse_hook = user32.SetWindowsHookExW(
                 self.WH_MOUSE_LL, self._mouse_proc, module, 0
             )
             if not self._mouse_hook:
                 self._hook_error = ctypes.get_last_error()
+        if self.on_registration is not None:
+            try:
+                self.root.after(0, lambda items=tuple(failures): self.on_registration(items))
+            except (RuntimeError, tk.TclError):
+                pass
         message = wintypes.MSG()
         try:
             while user32.GetMessageW(ctypes.byref(message), None, 0, 0) > 0:
-                if message.message == self.WM_HOTKEY:
-                    if message.wParam == 1:
-                        callback = self.on_toggle
-                    elif message.wParam == 2:
-                        callback = self.on_capture
-                    else:
-                        callback = self.on_move
-                    self.root.after(0, callback)
+                pass
         finally:
+            if self._keyboard_hook:
+                user32.UnhookWindowsHookEx(self._keyboard_hook)
+                self._keyboard_hook = None
             if self._mouse_hook:
                 user32.UnhookWindowsHookEx(self._mouse_hook)
                 self._mouse_hook = None
-            user32.UnregisterHotKey(None, 1)
-            user32.UnregisterHotKey(None, 2)
-            user32.UnregisterHotKey(None, 3)
+            self._pressed_hotkeys.clear()
 
     def stop(self) -> None:
         if self.thread_id:

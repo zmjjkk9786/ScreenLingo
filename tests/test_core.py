@@ -22,6 +22,7 @@ from screenlingo.ui import (
     force_on_realtime_start,
     lru_get,
     lru_put,
+    request_result_is_stale,
     ScreenLingoApp,
 )
 
@@ -53,6 +54,20 @@ class FakeOpener:
         return self.result
 
 
+class FakePool:
+    def __init__(self, result):
+        self.result = result
+        self.cleared = False
+
+    def request(self, *_args, **_kwargs):
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+
+    def clear(self):
+        self.cleared = True
+
+
 class CaptureTests(unittest.TestCase):
     def test_png_encoding(self):
         raw = bytes([0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])
@@ -68,6 +83,10 @@ class CaptureTests(unittest.TestCase):
         b = visual_signature(white, 4, 4, 2, 2)
         self.assertEqual(frame_difference(a, a), 0)
         self.assertGreater(frame_difference(a, b), 250)
+
+    def test_default_signature_is_dense_enough_for_thin_dialogue_glyphs(self):
+        raw = bytes([0, 0, 0, 0] * (128 * 72))
+        self.assertEqual(len(visual_signature(raw, 128, 72)), 64 * 36)
 
     def test_localized_dialogue_change_beats_global_average(self):
         before = (0,) * 576
@@ -86,13 +105,20 @@ class CaptureTests(unittest.TestCase):
     def test_go_rejects_unverified_text_only_model_selection(self):
         self.assertEqual(
             effective_visual_model("https://example.test/zen/go/v1", "kimi-k3"),
-            "kimi-k2.5",
+            "qwen3.5-plus",
         )
         self.assertEqual(
             effective_visual_model("https://example.test/zen/go/v1", "qwen3.5-plus"),
             "qwen3.5-plus",
         )
         self.assertEqual(effective_visual_model("https://example.test/v1", "kimi-k3"), "kimi-k3")
+
+    def test_slow_request_result_is_discarded_after_dialogue_changes(self):
+        before = (0,) * 576
+        dialogue_changed = (100,) * 5 + (0,) * 571
+        animated_noise = (180,) + (0,) * 575
+        self.assertTrue(request_result_is_stale(before, dialogue_changed, 16.5))
+        self.assertFalse(request_result_is_stale(before, animated_noise, 16.5))
 
     def test_normal_scheduler_uses_change_detection(self):
         self.assertIsNone(capture_decision(True, False, False, 1.7, 1.8))
@@ -298,7 +324,7 @@ class TranslationTests(unittest.TestCase):
             request = open_request.call_args.args[0]
             self.assertEqual(request.full_url, "https://example.test/v1/models")
             self.assertEqual(request.headers["Authorization"], "Bearer secret")
-            self.assertEqual(request.headers["User-agent"], "ScreenLingo/0.8.0")
+            self.assertEqual(request.headers["User-agent"], "ScreenLingo/0.8.1")
 
     def test_cost_saver_limits_translation_response(self):
         response = FakeResponse(
@@ -316,6 +342,8 @@ class TranslationTests(unittest.TestCase):
         prompt = payload["messages"][0]["content"][0]["text"]
         self.assertIn("at most 8 important visible text blocks", prompt)
         self.assertIn("translation back to source", prompt)
+        self.assertIn("couldn't", prompt)
+        self.assertIn("never reverse positive/negative meaning", prompt)
         self.assertNotIn('"translation":"..."', prompt)
 
     def test_subtitle_prompt_uses_fixed_boxes_and_active_vn_dialogue(self):
@@ -413,6 +441,22 @@ class TranslationTests(unittest.TestCase):
         request = urllib.request.Request(client.models_endpoint)
         self.assertIs(client._open(request), response)
         self.assertEqual(client.last_route, "直连回退")
+
+    def test_persistent_connection_rebuilds_pool_once_after_transient_eof(self):
+        failed_pool = FakePool(OSError("unexpected EOF"))
+        recovered_pool = FakePool(SimpleNamespace(
+            status=200, data=b'{"ok":true}', reason="OK", headers={},
+        ))
+        client = VisionTranslator(
+            "https://example.test/v1", "secret", "vision",
+            network_mode="直连（忽略系统代理）", persistent=True,
+        )
+        request = urllib.request.Request(client.models_endpoint)
+        with patch.object(client, "_new_pool", side_effect=[failed_pool, recovered_pool]):
+            with client._open(request) as response:
+                self.assertEqual(response.read(), b'{"ok":true}')
+        self.assertTrue(failed_pool.cleared)
+        self.assertEqual(client.last_route, "直连（已自动重连）")
 
 
 if __name__ == "__main__":

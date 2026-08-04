@@ -19,7 +19,10 @@ NETWORK_MODES = ("自动（代理失败后直连）", "直连（忽略系统代�
 ERROR_ALREADY_EXISTS = 183
 INSTANCE_MUTEX_NAME = "Local\\ScreenLingo.SingleInstance.v1"
 CACHE_LIMIT = 32
-GO_VISUAL_MODELS = ("kimi-k2.5", "qwen3.5-plus")
+GO_VISUAL_MODELS = ("qwen3.5-plus",)
+TOGGLE_HOTKEY = "F8"
+CAPTURE_HOTKEY = "F9"
+MOVE_HOTKEY = "F10"
 
 
 def acquire_instance_mutex():
@@ -83,6 +86,10 @@ def effective_interval(requested: float, cost_saver: bool, low_latency: bool = F
 
 def force_on_realtime_start(has_translation: bool, last_signature) -> bool:
     return not has_translation or last_signature is None
+
+
+def request_result_is_stale(request_signature, current_signature, threshold: float) -> bool:
+    return frame_difference(request_signature, current_signature) >= threshold
 
 
 def effective_image_dimension(configured: int, cost_saver: bool, low_latency: bool = False) -> int:
@@ -178,13 +185,17 @@ class ScreenLingoApp:
         self.needs_region_reselection = self.config.coordinate_system != "physical-v1"
         self.current_api_key = ""
         self.worker_results: queue.Queue = queue.Queue()
+        self.request_generation = 0
+        self.refresh_after_busy = False
+        self.stale_results_discarded = 0
         self.overlay = TranslationOverlay(root)
         self.hotkeys = GlobalHotkeys(
             root,
-            self.toggle_running,
+            lambda: self.toggle_running(from_hotkey=True),
             self.capture_now,
             self.toggle_overlay_drag,
             self.overlay.scroll_at,
+            self._hotkey_registration_finished,
         )
         self._variables()
         self._style()
@@ -196,13 +207,15 @@ class ScreenLingoApp:
         self.mode.trace_add("write", self._refresh_overlay)
         self.font_size.trace_add("write", self._refresh_overlay)
         self._apply_region_to_overlay()
-        self.root.bind_all("<Control-Shift-F8>", lambda _: self.toggle_running())
-        self.root.bind_all("<Control-Shift-F9>", lambda _: self.capture_now())
+        self.root.bind_all("<F8>", lambda _: self.toggle_running())
+        self.root.bind_all("<F9>", lambda _: self.capture_now())
         self.hotkeys.start()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(250, self._scheduler)
         if self.needs_region_reselection:
             self._set_status("DPI 坐标已修复，请重新选择翻译区域", active=False)
+        else:
+            self._set_status("就绪 · 可开始实时翻译", active=None)
 
     def _variables(self) -> None:
         c = self.config
@@ -306,9 +319,9 @@ class ScreenLingoApp:
 
         actions = ttk.Frame(outer)
         actions.pack(fill="x", pady=(18, 0))
-        self.start_button = ttk.Button(actions, text="开始实时翻译  Ctrl+Shift+F8", style="Accent.TButton", command=self.toggle_running)
+        self.start_button = ttk.Button(actions, text=f"开始实时翻译  {TOGGLE_HOTKEY}", style="Accent.TButton", command=self.toggle_running)
         self.start_button.pack(side="left", fill="x", expand=True)
-        ttk.Button(actions, text="翻译当前画面  Ctrl+Shift+F9", command=self.capture_now).pack(side="left", padx=(10, 0))
+        ttk.Button(actions, text=f"翻译当前画面  {CAPTURE_HOTKEY}", command=self.capture_now).pack(side="left", padx=(10, 0))
 
         status_bar = ttk.Frame(outer)
         status_bar.pack(fill="x", pady=(16, 0))
@@ -318,7 +331,7 @@ class ScreenLingoApp:
         ttk.Label(status_bar, textvariable=self.status, style="Sub.TLabel").pack(side="left", padx=(6, 0))
         status_actions = ttk.Frame(status_bar)
         status_actions.pack(side="right")
-        self.drag_button = ttk.Button(status_actions, text="移动译文  Ctrl+Shift+F10", command=self.toggle_overlay_drag)
+        self.drag_button = ttk.Button(status_actions, text=f"移动译文  {MOVE_HOTKEY}", command=self.toggle_overlay_drag)
         self.drag_button.pack(side="left", padx=(0, 8))
         ttk.Button(status_actions, text="清除译文与缓存", command=self.clear_translation_state).pack(side="left")
 
@@ -332,6 +345,12 @@ class ScreenLingoApp:
         self.status.set(compact if len(compact) <= 110 else compact[:107] + "...")
         color = "#16a37a" if active else ("#e04b45" if active is False else "#7c8b88")
         self.status_dot.itemconfigure(1, fill=color)
+
+    def _hotkey_registration_finished(self, failures: tuple[tuple[str, int], ...]) -> None:
+        if not failures:
+            return
+        labels = "、".join(label for label, _error in failures)
+        self._set_status(f"全局快捷键注册失败：{labels}；界面按钮仍可正常使用", active=False)
 
     def _mark_connection_unknown(self, *_args) -> None:
         if not self.connection_busy:
@@ -348,6 +367,9 @@ class ScreenLingoApp:
         self.overlay.show_result(self.last_result, mode, font_size)
 
     def clear_translation_state(self) -> None:
+        self.request_generation += 1
+        self.refresh_after_busy = False
+        self.stale_results_discarded = 0
         self.overlay.hide()
         self.last_result = None
         self.last_signature = None
@@ -362,7 +384,7 @@ class ScreenLingoApp:
 
     def toggle_overlay_drag(self) -> None:
         enabled = self.overlay.toggle_drag_mode()
-        self.drag_button.configure(text="结束移动  Ctrl+Shift+F10" if enabled else "移动译文  Ctrl+Shift+F10")
+        self.drag_button.configure(text=f"结束移动  {MOVE_HOTKEY}" if enabled else f"移动译文  {MOVE_HOTKEY}")
         self._set_status(
             "移动模式：拖动译文框；字幕滚轮始终可用" if enabled else "已固定译文框位置；字幕滚轮始终可用",
             active=None,
@@ -480,7 +502,7 @@ class ScreenLingoApp:
             self._saved_api_key_value = ""
         c.save()
 
-    def toggle_running(self) -> None:
+    def toggle_running(self, from_hotkey: bool = False) -> None:
         if not self.running:
             if self.needs_region_reselection:
                 messagebox.showerror("需要重新选择区域", "DPI 坐标系统已经修复，请先重新选择翻译区域。")
@@ -495,9 +517,12 @@ class ScreenLingoApp:
                 return
         self.running = not self.running
         self.start_button.configure(
-            text="停止实时翻译  Ctrl+Shift+F8" if self.running else "开始实时翻译  Ctrl+Shift+F8"
+            text=(f"停止实时翻译  {TOGGLE_HOTKEY}" if self.running else f"开始实时翻译  {TOGGLE_HOTKEY}")
         )
-        self._set_status("实时翻译运行中" if self.running else "实时翻译已暂停", active=self.running)
+        self._set_status(
+            "实时翻译运行中" if self.running else "实时翻译已暂停",
+            active=True if self.running else None,
+        )
         if self.running:
             force = force_on_realtime_start(self.has_translation, self.last_signature)
             if not force:
@@ -510,10 +535,18 @@ class ScreenLingoApp:
                 if force:
                     self.capture_once(force=True)
         else:
-            self.root.deiconify()
-            self.root.lift()
+            self.request_generation += 1
+            self.refresh_after_busy = False
+            if not from_hotkey:
+                self.root.deiconify()
+                self.root.lift()
 
     def capture_now(self) -> None:
+        if self.busy:
+            self.request_generation += 1
+            self.refresh_after_busy = True
+            self._set_status("已收到新的画面翻译请求 · 当前请求结束后立即更新", active=True)
+            return
         try:
             should_minimize = bool(self.auto_minimize.get())
         except tk.TclError:
@@ -544,20 +577,44 @@ class ScreenLingoApp:
             except queue.Empty:
                 return
             if kind == "success":
-                result, difference, cache_hit, elapsed_ms = payload
+                request_id, result, difference, cache_hit, elapsed_ms = payload
+                if request_id != self.request_generation:
+                    self._finish_obsolete_request()
+                    continue
                 self._finish_success(result, difference, cache_hit, elapsed_ms)
             elif kind == "translating":
-                self._set_status("正在请求 API 翻译…", active=True)
-            elif kind == "captured":
-                self._restore_overlay_after_capture()
+                if payload == self.request_generation:
+                    self._set_status("正在请求 API 翻译…", active=True)
             elif kind == "skipped":
-                self._finish_skipped(payload)
+                request_id, difference = payload
+                if request_id != self.request_generation:
+                    self._finish_obsolete_request()
+                    continue
+                self._finish_skipped(difference)
+            elif kind == "stale":
+                request_id, difference, stale_retry = payload
+                if request_id != self.request_generation:
+                    self._finish_obsolete_request()
+                    continue
+                self._finish_stale(difference, stale_retry)
             elif kind == "connection_success":
                 self._finish_connection_success(*payload)
             elif kind == "connection_error":
                 self._finish_connection_error(payload)
             else:
-                self._finish_error(payload)
+                request_id, error = payload
+                if request_id != self.request_generation:
+                    self._finish_obsolete_request()
+                    continue
+                self._finish_error(error)
+
+    def _finish_obsolete_request(self) -> None:
+        self.busy = False
+        self._restore_overlay_after_capture()
+        if self.refresh_after_busy:
+            self.stale_results_discarded += 1
+            self.refresh_after_busy = False
+            self.root.after(0, lambda: self.capture_once(force=True))
 
     def _finish_connection_success(self, models: tuple[str, ...], elapsed_ms: int, route: str) -> None:
         self.connection_busy = False
@@ -582,8 +639,11 @@ class ScreenLingoApp:
         self.api_connection.set(str(error))
         self._set_status("API 连接检测失败", active=False)
 
-    def capture_once(self, force: bool = False) -> None:
+    def capture_once(self, force: bool = False, stale_retry: bool = True) -> None:
         if self.busy:
+            if force:
+                self.request_generation += 1
+                self.refresh_after_busy = True
             return
         if self.needs_region_reselection:
             self._set_status("请先重新选择翻译区域", active=False)
@@ -594,6 +654,8 @@ class ScreenLingoApp:
             self._set_status(f"设置错误：{exc}", active=False)
             return
         self.busy = True
+        self.request_generation += 1
+        request_id = self.request_generation
         self.last_request_at = time.monotonic()
         c = self.config
         self._overlay_suppressed_for_capture = self.overlay.intersects_region(
@@ -604,10 +666,15 @@ class ScreenLingoApp:
             self.root.update_idletasks()
         if force or self.last_signature is None:
             self._set_status("正在读取画面…", active=True)
-        thread = threading.Thread(target=self._translate_worker, args=(force,), daemon=True, name="screenlingo-translate")
+        thread = threading.Thread(
+            target=self._translate_worker,
+            args=(force, request_id, stale_retry),
+            daemon=True,
+            name="screenlingo-translate",
+        )
         thread.start()
 
-    def _translate_worker(self, force: bool) -> None:
+    def _translate_worker(self, force: bool, request_id: int, stale_retry: bool) -> None:
         try:
             c = self.config
             frame = capture_region(
@@ -617,11 +684,10 @@ class ScreenLingoApp:
                 c.region_height,
                 effective_image_dimension(c.max_image_dimension, c.cost_saver, c.low_latency),
             )
-            self.worker_results.put(("captured", None))
             difference = frame_difference(self.last_signature, frame.signature)
             self.last_signature = frame.signature
             if not force and difference < c.change_threshold:
-                self.worker_results.put(("skipped", difference))
+                self.worker_results.put(("skipped", (request_id, difference)))
                 return
             cache_key = (
                 c.model, c.source_language, c.target_language,
@@ -632,19 +698,33 @@ class ScreenLingoApp:
                 with self.cache_lock:
                     cached_result = lru_get(self.translation_cache, cache_key)
                 if cached_result is not None:
-                    self.worker_results.put(("success", (cached_result, difference, True, 0)))
+                    self.worker_results.put(("success", (request_id, cached_result, difference, True, 0)))
                     return
             translator = MockTranslator() if c.mock_mode else self._get_translator()
-            self.worker_results.put(("translating", None))
+            self.worker_results.put(("translating", request_id))
             api_started = time.perf_counter()
             result = translator.translate(frame.png, c.source_language, c.target_language)
             elapsed_ms = round((time.perf_counter() - api_started) * 1000)
             if use_cache and result.segments:
                 with self.cache_lock:
                     lru_put(self.translation_cache, cache_key, result)
-            self.worker_results.put(("success", (result, difference, False, elapsed_ms)))
+            current_frame = capture_region(
+                c.region_x,
+                c.region_y,
+                c.region_width,
+                c.region_height,
+                effective_image_dimension(c.max_image_dimension, c.cost_saver, c.low_latency),
+            )
+            stale_difference = frame_difference(frame.signature, current_frame.signature)
+            self.last_signature = current_frame.signature
+            if request_result_is_stale(frame.signature, current_frame.signature, c.change_threshold):
+                self.worker_results.put(
+                    ("stale", (request_id, stale_difference, stale_retry))
+                )
+                return
+            self.worker_results.put(("success", (request_id, result, difference, False, elapsed_ms)))
         except Exception as exc:
-            self.worker_results.put(("translation_error", exc))
+            self.worker_results.put(("translation_error", (request_id, exc)))
 
     def _restore_overlay_after_capture(self) -> None:
         if not self._overlay_suppressed_for_capture:
@@ -659,27 +739,54 @@ class ScreenLingoApp:
         self, result, difference: float, cache_hit: bool = False, elapsed_ms: int = 0
     ) -> None:
         self.busy = False
+        self.refresh_after_busy = False
         self.last_result = result
         self.last_result_empty = not bool(result.segments)
         self.has_translation = bool(result.segments)
         self.overlay.show_result(result, self.config.overlay_mode, self.config.font_size)
         if not result.segments:
-            self._set_status("当前区域未识别到可翻译文字 · 等待画面变化或按 Ctrl+Shift+F9 重试", active=False)
+            self._set_status(f"当前区域未识别到可翻译文字 · 等待画面变化或按 {CAPTURE_HOTKEY} 重试", active=None)
             return
+        if not cache_hit and not self.config.mock_mode:
+            self.api_connection.set(f"翻译 API 可用 · 当前模型：{self.model.get()}")
         language = f" · 检测到 {result.detected_language}" if result.detected_language else ""
         cost_note = " · 命中缓存，未调用 API" if cache_hit else ""
         latency_note = "" if cache_hit else f" · 翻译耗时 {elapsed_ms} ms"
+        stale_note = (
+            f" · 已跳过 {self.stale_results_discarded} 条过期结果"
+            if self.stale_results_discarded else ""
+        )
+        self.stale_results_discarded = 0
         self._set_status(
-            f"已覆盖 {len(result.segments)} 段译文{language}{latency_note} · 画面变化 {difference:.1f}{cost_note}",
+            f"已覆盖 {len(result.segments)} 段译文{language}{latency_note} · 画面变化 {difference:.1f}{cost_note}{stale_note}",
             active=True,
         )
 
     def _finish_skipped(self, difference: float) -> None:
         self.busy = False
+        self.refresh_after_busy = False
+        self._restore_overlay_after_capture()
         if self.has_translation:
             self._set_status(f"画面未变化，已保留当前译文 · 变化 {difference:.1f}", active=True)
         else:
-            self._set_status(f"画面未变化 · 按 Ctrl+Shift+F9 可强制重新识别 · 变化 {difference:.1f}")
+            self._set_status(f"画面未变化 · 按 {CAPTURE_HOTKEY} 可强制重新识别 · 变化 {difference:.1f}")
+
+    def _finish_stale(self, difference: float, stale_retry: bool) -> None:
+        self.busy = False
+        self.refresh_after_busy = False
+        self.stale_results_discarded += 1
+        self.overlay.hide()
+        self.last_result = None
+        self.has_translation = False
+        self.last_result_empty = False
+        self._set_status(
+            f"画面在翻译期间已更新，已丢弃过期译文 · 变化 {difference:.1f}",
+            active=True,
+        )
+        if self.running:
+            self.last_request_at = 0.0
+        elif stale_retry:
+            self.root.after(0, lambda: self.capture_once(force=True, stale_retry=False))
 
     def _finish_error(self, error: Exception) -> None:
         self.busy = False
@@ -687,9 +794,11 @@ class ScreenLingoApp:
         self.last_result_empty = False
         self.overlay.hide()
         self.has_translation = False
-        self.start_button.configure(text="开始实时翻译  Ctrl+Shift+F8")
+        self.start_button.configure(text=f"开始实时翻译  {TOGGLE_HOTKEY}")
         self.root.deiconify()
         self.root.lift()
+        if hasattr(self, "config") and not self.config.mock_mode:
+            self.api_connection.set(f"翻译请求失败：{error}")
         self._set_status(f"翻译已暂停：{error}", active=False)
 
     def close(self) -> None:
@@ -698,6 +807,8 @@ class ScreenLingoApp:
         except Exception:
             pass
         self.running = False
+        self.request_generation += 1
+        self.refresh_after_busy = False
         self.hotkeys.stop()
         self.overlay.window.destroy()
         self.root.destroy()
@@ -709,7 +820,7 @@ def run() -> None:
     if mutex is None:
         ctypes.windll.user32.MessageBoxW(
             None,
-            "ScreenLingo 已在运行。请使用现有窗口或按 Ctrl+Shift+F8/F9。",
+            f"ScreenLingo 已在运行。请使用现有窗口或按 {TOGGLE_HOTKEY}/{CAPTURE_HOTKEY}。",
             "ScreenLingo",
             0x30,
         )
