@@ -6,12 +6,14 @@ import threading
 import time
 import tkinter as tk
 from collections import OrderedDict
+from dataclasses import replace
 from tkinter import messagebox, ttk
 
 from .capture import capture_region, frame_difference
 from .config import AppConfig, api_key_from_environment, protect_api_key
+from .local_ocr import LocalOCREngine
 from .overlay import GlobalHotkeys, TranslationOverlay
-from .translator import MockTranslator, VisionTranslator
+from .translator import MockTranslator, Segment, TranslationResult, VisionTranslator
 
 
 LANGUAGES = ("English", "简体中文", "繁體中文", "日本語", "한국어", "Español", "Français", "Deutsch", "Português")
@@ -19,7 +21,6 @@ NETWORK_MODES = ("自动（代理失败后直连）", "直连（忽略系统代�
 ERROR_ALREADY_EXISTS = 183
 INSTANCE_MUTEX_NAME = "Local\\ScreenLingo.SingleInstance.v1"
 CACHE_LIMIT = 32
-GO_VISUAL_MODELS = ("qwen3.5-plus",)
 TOGGLE_HOTKEY = "F8"
 CAPTURE_HOTKEY = "F9"
 MOVE_HOTKEY = "F10"
@@ -73,15 +74,13 @@ def capture_decision(running: bool, busy: bool, last_result_empty: bool, elapsed
 
 
 def effective_visual_model(api_base: str, selected: str) -> str:
-    if "/zen/go/" in api_base and selected not in GO_VISUAL_MODELS:
-        return GO_VISUAL_MODELS[0]
-    return selected
+    return selected.strip()
 
 
 def effective_interval(requested: float, cost_saver: bool, low_latency: bool = False) -> float:
     # Frame comparison is local and consumes no API tokens. Cost saving is handled
     # by change detection, caching, image size, and response limits.
-    return max(0.8, requested)
+    return max(0.25, requested)
 
 
 def force_on_realtime_start(has_translation: bool, last_signature) -> bool:
@@ -94,7 +93,7 @@ def request_result_is_stale(request_signature, current_signature, threshold: flo
 
 def effective_image_dimension(configured: int, cost_saver: bool, low_latency: bool = False) -> int:
     if low_latency:
-        return min(configured, 768)
+        return min(configured, 960)
     return min(configured, 1280) if cost_saver else configured
 
 
@@ -181,6 +180,8 @@ class ScreenLingoApp:
         self.translator_lock = threading.Lock()
         self.translator_client = None
         self.translator_client_key = None
+        self.ocr_engine = None
+        self.ocr_lock = threading.Lock()
         self._overlay_suppressed_for_capture = False
         self.needs_region_reselection = self.config.coordinate_system != "physical-v1"
         self.current_api_key = ""
@@ -212,14 +213,33 @@ class ScreenLingoApp:
         self.hotkeys.start()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(250, self._scheduler)
+        if self.config.local_ocr and not self.config.mock_mode:
+            # RapidOCR has a noticeable one-time model initialization cost. Load it
+            # while the user is choosing a region instead of charging that cost to
+            # the first subtitle request.
+            threading.Thread(
+                target=self._warm_local_ocr,
+                daemon=True,
+                name="screenlingo-ocr-warmup",
+            ).start()
         if self.needs_region_reselection:
             self._set_status("DPI 坐标已修复，请重新选择翻译区域", active=False)
         else:
             self._set_status("就绪 · 可开始实时翻译", active=None)
 
+    def _warm_local_ocr(self) -> None:
+        try:
+            with self.ocr_lock:
+                if self.ocr_engine is None:
+                    self.ocr_engine = LocalOCREngine()
+                    self.ocr_engine.warm_up()
+        except Exception:
+            # The normal translation path reports the actionable dependency error.
+            # Warm-up is deliberately silent so startup remains usable.
+            return
+
     def _variables(self) -> None:
         c = self.config
-        c.model = effective_visual_model(c.api_base, c.model)
         saved_api_key = c.load_saved_api_key()
         self._saved_api_key_value = saved_api_key
         self.api_key = tk.StringVar(value=api_key_from_environment() or saved_api_key)
@@ -236,6 +256,7 @@ class ScreenLingoApp:
         self.auto_minimize = tk.BooleanVar(value=c.auto_minimize)
         self.cost_saver = tk.BooleanVar(value=c.cost_saver)
         self.low_latency = tk.BooleanVar(value=c.low_latency)
+        self.local_ocr = tk.BooleanVar(value=c.local_ocr)
         self.save_api_key = tk.BooleanVar(value=c.save_api_key and bool(saved_api_key))
         self.mock_mode = tk.BooleanVar(value=c.mock_mode)
         self.region_text = tk.StringVar()
@@ -303,7 +324,7 @@ class ScreenLingoApp:
         ttk.Label(capture, textvariable=self.region_text).grid(row=0, column=0, columnspan=2, sticky="w")
         ttk.Button(capture, text="选择区域", command=self.select_region).grid(row=0, column=2, sticky="e")
         ttk.Label(capture, text="请求间隔（秒）").grid(row=1, column=0, sticky="w", pady=(12, 0))
-        ttk.Spinbox(capture, from_=0.8, to=10.0, increment=0.2, textvariable=self.interval, width=9).grid(row=1, column=1, sticky="w", pady=(12, 0))
+        ttk.Spinbox(capture, from_=0.25, to=10.0, increment=0.25, textvariable=self.interval, width=9).grid(row=1, column=1, sticky="w", pady=(12, 0))
         ttk.Label(capture, text="更新阈值").grid(row=1, column=2, sticky="e", padx=(20, 8), pady=(12, 0))
         ttk.Spinbox(capture, from_=0.0, to=30.0, increment=0.5, textvariable=self.threshold, width=9).grid(row=1, column=3, sticky="e", pady=(12, 0))
         ttk.Checkbutton(
@@ -313,8 +334,11 @@ class ScreenLingoApp:
             capture, text="省流模式（缓存、降低图片尺寸并限制输出）", variable=self.cost_saver
         ).grid(row=2, column=2, columnspan=2, sticky="e", pady=(10, 0))
         ttk.Checkbutton(
-            capture, text="极速模式（省 Token，可能降低译文质量）", variable=self.low_latency
+            capture, text="实时优先（限制段数与输出，保留高清识别）", variable=self.low_latency
         ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Checkbutton(
+            capture, text="本地 OCR + 文本翻译（推荐，更快）", variable=self.local_ocr
+        ).grid(row=3, column=2, columnspan=2, sticky="e", pady=(8, 0))
         capture.columnconfigure(1, weight=1)
 
         actions = ttk.Frame(outer)
@@ -467,7 +491,10 @@ class ScreenLingoApp:
 
     def _apply_region_to_overlay(self) -> None:
         c = self.config
-        self.region_text.set(f"区域：{c.region_width} × {c.region_height}，位置 ({c.region_x}, {c.region_y})")
+        large_note = " · 选区过大，只框对白区会明显更快" if c.region_width * c.region_height > 1_200_000 else ""
+        self.region_text.set(
+            f"区域：{c.region_width} × {c.region_height}，位置 ({c.region_x}, {c.region_y}){large_note}"
+        )
         self.overlay.set_region(c.region_x, c.region_y, c.region_width, c.region_height)
 
     def _sync_config(self) -> None:
@@ -475,8 +502,8 @@ class ScreenLingoApp:
         c.api_base = self.api_base.get().strip()
         selected_model = self.model.get().strip()
         c.model = effective_visual_model(c.api_base, selected_model)
-        if c.model != selected_model:
-            self.model.set(c.model)
+        if not c.model:
+            raise ValueError("请选择或输入模型")
         c.network_mode = self.network_mode.get()
         c.proxy_url = self.proxy_url.get().strip()
         c.source_language = self.source_language.get()
@@ -484,6 +511,7 @@ class ScreenLingoApp:
         c.auto_minimize = bool(self.auto_minimize.get())
         c.cost_saver = bool(self.cost_saver.get())
         c.low_latency = bool(self.low_latency.get())
+        c.local_ocr = bool(self.local_ocr.get())
         c.interval_seconds = effective_interval(float(self.interval.get()), c.cost_saver, c.low_latency)
         if abs(float(self.interval.get()) - c.interval_seconds) > 0.001:
             self.interval.set(c.interval_seconds)
@@ -585,6 +613,9 @@ class ScreenLingoApp:
             elif kind == "translating":
                 if payload == self.request_generation:
                     self._set_status("正在请求 API 翻译…", active=True)
+            elif kind == "ocr":
+                if payload == self.request_generation:
+                    self._set_status("正在本地识别画面文字…", active=True)
             elif kind == "skipped":
                 request_id, difference = payload
                 if request_id != self.request_generation:
@@ -619,16 +650,13 @@ class ScreenLingoApp:
     def _finish_connection_success(self, models: tuple[str, ...], elapsed_ms: int, route: str) -> None:
         self.connection_busy = False
         self.connect_button.configure(state="normal", text="重新检测并刷新模型")
-        verified_visual_models = tuple(model for model in GO_VISUAL_MODELS if model in models)
-        selectable_models = verified_visual_models if "/zen/go/" in self.config.api_base else models
-        self.model_combo.configure(values=selectable_models)
+        self.model_combo.configure(values=models)
         current = self.model.get().strip()
-        go_visual_model = bool(verified_visual_models)
-        if current not in selectable_models:
-            self.model.set(selectable_models[0])
-        hint = " · Go 仅列出已验证的图片模型" if go_visual_model else ""
+        if not current:
+            self.model.set(models[0])
         self.api_connection.set(
-            f"连接成功 · {len(models)} 个模型 · 模型列表检测 {elapsed_ms} ms（非翻译耗时） · 网络：{route}{hint}"
+            f"连接成功 · 已完整读取 {len(models)} 个可调用模型 · {elapsed_ms} ms · 网络：{route} · "
+            "/models 不保证模型支持图片"
         )
         self._set_status(f"API 连接成功，当前模型：{self.model.get()}", active=True)
         self._sync_config()
@@ -691,7 +719,7 @@ class ScreenLingoApp:
                 return
             cache_key = (
                 c.model, c.source_language, c.target_language,
-                c.cost_saver, c.low_latency, frame.signature,
+                c.cost_saver, c.low_latency, c.local_ocr, frame.signature,
             )
             use_cache = c.cost_saver or c.low_latency
             if use_cache:
@@ -701,9 +729,52 @@ class ScreenLingoApp:
                     self.worker_results.put(("success", (request_id, cached_result, difference, True, 0)))
                     return
             translator = MockTranslator() if c.mock_mode else self._get_translator()
-            self.worker_results.put(("translating", request_id))
             api_started = time.perf_counter()
-            result = translator.translate(frame.png, c.source_language, c.target_language)
+            if c.local_ocr and not c.mock_mode:
+                self.worker_results.put(("ocr", request_id))
+                with self.ocr_lock:
+                    if self.ocr_engine is None:
+                        self.ocr_engine = LocalOCREngine()
+                    ocr_lines, ocr_ms = self.ocr_engine.recognize(
+                        frame.png, limit=4 if c.low_latency else 8
+                    )
+                if c.overlay_mode == "底部字幕":
+                    # A visual-novel sentence is often split into several OCR boxes.
+                    # Bottom subtitles do not need box-level placement, so translate
+                    # the complete active utterance as one item.  This prevents the
+                    # model from dropping one of several tiny JSON entries and also
+                    # reduces response overhead on the realtime path.
+                    utterance = " ".join(line.text.strip() for line in ocr_lines if line.text.strip())
+                    source_segments = (
+                        (Segment(utterance, "", 0, 0, 1000, 100),)
+                        if utterance else ()
+                    )
+                else:
+                    source_segments = tuple(
+                        Segment(
+                            line.text,
+                            "",
+                            round(line.x * 1000 / frame.width),
+                            round(line.y * 1000 / frame.height),
+                            max(1, round(line.width * 1000 / frame.width)),
+                            max(1, round(line.height * 1000 / frame.height)),
+                        )
+                        for line in ocr_lines
+                    )
+                if source_segments:
+                    self.worker_results.put(("translating", request_id))
+                    result = translator.translate_text(
+                        source_segments, c.source_language, c.target_language
+                    )
+                    result = replace(result, ocr_ms=ocr_ms)
+                else:
+                    result = TranslationResult(
+                        (), c.source_language, "local_ocr",
+                        backend="本地 OCR + 文本翻译", ocr_ms=ocr_ms,
+                    )
+            else:
+                self.worker_results.put(("translating", request_id))
+                result = translator.translate(frame.png, c.source_language, c.target_language)
             elapsed_ms = round((time.perf_counter() - api_started) * 1000)
             if use_cache and result.segments:
                 with self.cache_lock:
@@ -751,14 +822,22 @@ class ScreenLingoApp:
             self.api_connection.set(f"翻译 API 可用 · 当前模型：{self.model.get()}")
         language = f" · 检测到 {result.detected_language}" if result.detected_language else ""
         cost_note = " · 命中缓存，未调用 API" if cache_hit else ""
-        latency_note = "" if cache_hit else f" · 翻译耗时 {elapsed_ms} ms"
+        latency_note = "" if cache_hit else f" · 总耗时 {elapsed_ms} ms"
+        if not cache_hit and getattr(result, "backend", "") == "本地 OCR + 文本翻译":
+            latency_note += (
+                f"（OCR {getattr(result, 'ocr_ms', 0)} ms + "
+                f"文本翻译 {getattr(result, 'translation_ms', 0)} ms）"
+            )
         stale_note = (
             f" · 已跳过 {self.stale_results_discarded} 条过期结果"
             if self.stale_results_discarded else ""
         )
         self.stale_results_discarded = 0
+        quality_note = ""
+        if getattr(result, "quality_repaired", False):
+            quality_note = " · 翻译 Skill 已自动纠偏"
         self._set_status(
-            f"已覆盖 {len(result.segments)} 段译文{language}{latency_note} · 画面变化 {difference:.1f}{cost_note}{stale_note}",
+            f"已覆盖 {len(result.segments)} 段译文{language}{latency_note}{quality_note} · 画面变化 {difference:.1f}{cost_note}{stale_note}",
             active=True,
         )
 

@@ -66,14 +66,14 @@ def unprotect_api_key(value: str) -> str:
 
 @dataclass
 class AppConfig:
-    schema_version: int = 8
+    schema_version: int = 9
     api_base: str = "https://api.openai.com/v1"
     model: str = "gpt-4.1-mini"
     network_mode: str = "自动（代理失败后直连）"
     proxy_url: str = ""
     source_language: str = "自动检测"
     target_language: str = "简体中文"
-    interval_seconds: float = 0.8
+    interval_seconds: float = 0.5
     change_threshold: float = 12.0
     max_image_dimension: int = 1600
     region_x: int = 100
@@ -85,7 +85,8 @@ class AppConfig:
     font_size: int = 22
     auto_minimize: bool = True
     cost_saver: bool = True
-    low_latency: bool = False
+    low_latency: bool = True
+    local_ocr: bool = True
     save_api_key: bool = False
     api_key_encrypted: str = ""
     mock_mode: bool = False
@@ -123,6 +124,15 @@ class AppConfig:
                 data["interval_seconds"] = min(0.8, float(data.get("interval_seconds", 0.8)))
             except (TypeError, ValueError):
                 data["interval_seconds"] = 0.8
+            schema_version = 8
+        if schema_version < 9:
+            data["schema_version"] = 9
+            data["low_latency"] = True
+            try:
+                data["interval_seconds"] = min(0.5, float(data.get("interval_seconds", 0.5)))
+            except (TypeError, ValueError):
+                data["interval_seconds"] = 0.5
+            data["local_ocr"] = True
         allowed = cls.__dataclass_fields__.keys()
         return cls(**{key: value for key, value in data.items() if key in allowed})
 

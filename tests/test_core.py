@@ -11,8 +11,13 @@ from urllib.error import URLError
 
 from screenlingo.capture import bgra_to_png, frame_difference, visual_signature
 from screenlingo.config import AppConfig, protect_api_key, unprotect_api_key
+from screenlingo.local_ocr import OCRLine, select_active_lines
 from screenlingo.overlay import TranslationOverlay
-from screenlingo.translation_skill import translation_skill_rules
+from screenlingo.translation_skill import (
+    target_language_directive,
+    translation_quality_issues,
+    translation_skill_rules,
+)
 from screenlingo.translator import Segment, TranslationResult, VisionTranslator, parse_translation
 from screenlingo.ui import (
     capture_decision,
@@ -102,15 +107,9 @@ class CaptureTests(unittest.TestCase):
         self.assertIsNone(capture_decision(True, False, True, 1.7, 1.8))
         self.assertIs(capture_decision(True, False, True, 1.8, 1.8), False)
 
-    def test_go_rejects_unverified_text_only_model_selection(self):
-        self.assertEqual(
-            effective_visual_model("https://example.test/zen/go/v1", "kimi-k3"),
-            "qwen3.5-plus",
-        )
-        self.assertEqual(
-            effective_visual_model("https://example.test/zen/go/v1", "qwen3.5-plus"),
-            "qwen3.5-plus",
-        )
+    def test_model_selection_is_never_hidden_or_replaced(self):
+        self.assertEqual(effective_visual_model("https://example.test/zen/go/v1", "kimi-k3"), "kimi-k3")
+        self.assertEqual(effective_visual_model("https://example.test/zen/go/v1", " qwen3.6-plus "), "qwen3.6-plus")
         self.assertEqual(effective_visual_model("https://example.test/v1", "kimi-k3"), "kimi-k3")
 
     def test_slow_request_result_is_discarded_after_dialogue_changes(self):
@@ -125,12 +124,13 @@ class CaptureTests(unittest.TestCase):
         self.assertIs(capture_decision(True, False, False, 1.8, 1.8), False)
 
     def test_cost_saver_limits_frequency_and_image_size(self):
-        self.assertEqual(effective_interval(0.4, True), 0.8)
+        self.assertEqual(effective_interval(0.1, True), 0.25)
+        self.assertEqual(effective_interval(0.4, True), 0.4)
         self.assertEqual(effective_interval(1.0, False), 1.0)
         self.assertEqual(effective_image_dimension(1600, True), 1280)
         self.assertEqual(effective_image_dimension(1600, False), 1600)
-        self.assertEqual(effective_interval(0.5, False, True), 0.8)
-        self.assertEqual(effective_image_dimension(1600, False, True), 768)
+        self.assertEqual(effective_interval(0.5, False, True), 0.5)
+        self.assertEqual(effective_image_dimension(1600, False, True), 960)
 
     def test_realtime_start_does_not_retranslate_visible_page(self):
         self.assertFalse(force_on_realtime_start(True, (1, 2, 3)))
@@ -199,12 +199,30 @@ class CaptureTests(unittest.TestCase):
     def test_translation_skill_has_fast_and_reviewed_profiles(self):
         fast = translation_skill_rules(True)
         quality = translation_skill_rules(False)
-        self.assertIn("never word by word", fast)
-        self.assertIn("Do not invent or omit", fast)
-        self.assertIn("source to translation", quality)
-        self.assertIn("translation back to source", quality)
+        self.assertIn("target language and writing system are binding", fast)
+        self.assertIn("Do not explain, summarize, embellish", fast)
+        self.assertIn("source-to-translation", quality)
+        self.assertIn("translation-to-source", quality)
         self.assertIn("UI labels", quality)
-        self.assertIn("dialogue", quality)
+        self.assertIn("Dialogue", quality)
+
+    def test_translation_quality_gate_rejects_wrong_script_and_lost_negation(self):
+        issues = translation_quality_issues(
+            "I couldn't breathe, but I still felt pain.",
+            "息ができたが、まだ痛みを感じた。",
+            "简体中文",
+        )
+        self.assertIn("目标中文中出现日文假名", issues)
+        self.assertIn("否定极性可能丢失", issues)
+        self.assertEqual(
+            translation_quality_issues(
+                "I couldn't breathe, but I still felt pain.",
+                "我无法呼吸，却依然感到疼痛。",
+                "简体中文",
+            ),
+            (),
+        )
+        self.assertIn("Japanese kana is forbidden", target_language_directive("简体中文"))
 
     def test_translation_cache_is_lru_bounded(self):
         cache = OrderedDict()
@@ -213,6 +231,17 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(lru_get(cache, "a"), 1)
         lru_put(cache, "c", 3, limit=2)
         self.assertEqual(tuple(cache), ("a", "c"))
+
+    def test_local_ocr_discards_faded_history_and_keeps_wrapped_active_lines(self):
+        lines = (
+            OCRLine("old history", 0, 10, 200, 30, 0.99, 11.0),
+            OCRLine("current line one", 0, 60, 240, 30, 0.98, 31.0),
+            OCRLine("current line two", 0, 95, 220, 30, 0.97, 29.0),
+        )
+        self.assertEqual(
+            [line.text for line in select_active_lines(lines)],
+            ["current line one", "current line two"],
+        )
 
     def test_translation_error_pauses_realtime_loop(self):
         calls = []
@@ -303,12 +332,12 @@ class TranslationTests(unittest.TestCase):
             path = Path(directory) / "config.json"
             path.write_text(json.dumps({"interval_seconds": 2.5}), encoding="utf-8")
             config = AppConfig.load(path)
-            self.assertFalse(config.low_latency)
-            self.assertEqual(config.interval_seconds, 0.8)
+            self.assertTrue(config.low_latency)
+            self.assertEqual(config.interval_seconds, 0.5)
             self.assertEqual(config.change_threshold, 12.0)
             self.assertEqual(config.overlay_mode, "底部字幕")
             self.assertTrue(config.auto_minimize)
-            self.assertEqual(config.schema_version, 8)
+            self.assertEqual(config.schema_version, 9)
 
     def test_models_endpoint_from_chat_endpoint(self):
         client = VisionTranslator("https://example.test/v1/chat/completions", "key", "model")
@@ -324,7 +353,7 @@ class TranslationTests(unittest.TestCase):
             request = open_request.call_args.args[0]
             self.assertEqual(request.full_url, "https://example.test/v1/models")
             self.assertEqual(request.headers["Authorization"], "Bearer secret")
-            self.assertEqual(request.headers["User-agent"], "ScreenLingo/0.8.1")
+            self.assertEqual(request.headers["User-agent"], "ScreenLingo/0.8.2")
 
     def test_cost_saver_limits_translation_response(self):
         response = FakeResponse(
@@ -337,13 +366,13 @@ class TranslationTests(unittest.TestCase):
             client.translate(b"png", "Japanese", "English")
             payload = json.loads(open_request.call_args.args[0].data.decode("utf-8"))
         self.assertEqual(payload["temperature"], 0.0)
-        self.assertEqual(payload["max_tokens"], 900)
+        self.assertEqual(payload["max_tokens"], 700)
         self.assertNotIn("thinking", payload)
         prompt = payload["messages"][0]["content"][0]["text"]
-        self.assertIn("at most 8 important visible text blocks", prompt)
-        self.assertIn("translation back to source", prompt)
-        self.assertIn("couldn't", prompt)
-        self.assertIn("never reverse positive/negative meaning", prompt)
+        self.assertIn("at most 8 complete important blocks", prompt)
+        self.assertIn("translation-to-source", prompt)
+        self.assertIn("negation", prompt)
+        self.assertIn("target language and writing system are binding", prompt)
         self.assertNotIn('"translation":"..."', prompt)
 
     def test_subtitle_prompt_uses_fixed_boxes_and_active_vn_dialogue(self):
@@ -358,8 +387,8 @@ class TranslationTests(unittest.TestCase):
             client.translate(b"png", "English", "简体中文")
             payload = json.loads(open_request.call_args.args[0].data.decode("utf-8"))
         prompt = payload["messages"][0]["content"][0]["text"]
-        self.assertIn("current bright or high-contrast dialogue", prompt)
-        self.assertIn("Omit dim or faded previous dialogue", prompt)
+        self.assertIn("current bright or high-contrast line", prompt)
+        self.assertIn("dim or faded lines are history", prompt)
         self.assertIn("Set x=0, y=0, width=1000, height=100", prompt)
         self.assertNotIn("tight, non-overlapping box", prompt)
 
@@ -383,7 +412,7 @@ class TranslationTests(unittest.TestCase):
         self.assertIn("The fire spread. => 火势蔓延开来。", prompt)
         self.assertIn("do not repeat it", prompt)
 
-    def test_low_latency_uses_low_detail_and_short_output(self):
+    def test_realtime_priority_keeps_high_detail_and_short_output(self):
         response = FakeResponse(
             json.dumps({"choices": [{"message": {"content": '{"segments":[]}'}}]}).encode()
         )
@@ -394,10 +423,10 @@ class TranslationTests(unittest.TestCase):
             client.translate(b"png", "Japanese", "English")
             payload = json.loads(open_request.call_args.args[0].data.decode("utf-8"))
         content = payload["messages"][0]["content"]
-        self.assertEqual(payload["max_tokens"], 300)
+        self.assertEqual(payload["max_tokens"], 320)
         self.assertEqual(payload["thinking"], {"type": "disabled"})
-        self.assertEqual(content[1]["image_url"]["detail"], "low")
-        self.assertIn("at most 4 blocks", content[0]["text"])
+        self.assertEqual(content[1]["image_url"]["detail"], "high")
+        self.assertIn("at most 4 complete important blocks", content[0]["text"])
 
     def test_kimi_quality_mode_also_disables_reasoning(self):
         response = FakeResponse(
@@ -411,8 +440,64 @@ class TranslationTests(unittest.TestCase):
             client.translate(b"png", "English", "简体中文")
             payload = json.loads(open_request.call_args.args[0].data.decode("utf-8"))
         self.assertEqual(payload["thinking"], {"type": "disabled"})
-        self.assertEqual(payload["max_tokens"], 1600)
+        self.assertEqual(payload["max_tokens"], 1100)
         self.assertEqual(payload["messages"][0]["content"][1]["image_url"]["detail"], "high")
+
+    def test_wrong_target_script_is_repaired_from_exact_source(self):
+        vision = FakeResponse(json.dumps({"choices": [{"message": {"content": json.dumps({
+            "detected_language": "English",
+            "screen_type": "visual_novel_narration",
+            "segments": [{
+                "source": "And so, everything other than my body perished.",
+                "translation": "そして、私の体以外のすべてが滅びた。",
+                "active": True, "x": 0, "y": 0, "width": 1000, "height": 100,
+            }],
+        })}}]}).encode())
+        repaired = FakeResponse(json.dumps({"choices": [{"message": {"content": json.dumps({
+            "translations": [{"index": 0, "translation": "于是，除了我的身体之外，一切都消亡了。"}]
+        })}}]}).encode())
+        client = VisionTranslator(
+            "https://example.test/zen/go/v1", "secret", "qwen3.5-plus",
+            cost_saver=True, low_latency=True, subtitle_mode=True,
+        )
+        with patch.object(client, "_open", side_effect=[vision, repaired]) as open_request:
+            result = client.translate(b"png", "English", "简体中文")
+        self.assertEqual(open_request.call_count, 2)
+        self.assertTrue(result.quality_repaired)
+        self.assertEqual(result.segments[0].translation, "于是，除了我的身体之外，一切都消亡了。")
+        self.assertIn("目标中文中出现日文假名", result.quality_issues)
+
+    def test_local_ocr_text_path_uses_any_selected_text_model_without_image(self):
+        response = FakeResponse(json.dumps({"choices": [{"message": {
+            "content": "于是，除了我的身体之外，一切都消亡了。"
+        }}]}).encode())
+        client = VisionTranslator(
+            "https://example.test/zen/go/v1", "secret", "deepseek-v4-flash",
+            cost_saver=True, low_latency=True,
+        )
+        source = (Segment("And so, everything other than my body perished.", "", 0, 0, 1000, 100),)
+        with patch.object(client, "_open", return_value=response) as open_request:
+            result = client.translate_text(source, "English", "简体中文")
+        payload = json.loads(open_request.call_args.args[0].data.decode("utf-8"))
+        self.assertEqual(payload["model"], "deepseek-v4-flash")
+        self.assertNotIn("image_url", json.dumps(payload))
+        self.assertNotIn("response_format", payload)
+        self.assertEqual(payload["max_tokens"], 120)
+        self.assertEqual(result.backend, "本地 OCR + 文本翻译")
+        self.assertEqual(result.segments[0].translation, "于是，除了我的身体之外，一切都消亡了。")
+
+    def test_local_ocr_direct_path_finishes_model_only_ellipsis(self):
+        response = FakeResponse(json.dumps({"choices": [{"message": {
+            "content": "尽可能简单地说……"
+        }}]}).encode())
+        client = VisionTranslator(
+            "https://example.test/zen/go/v1", "secret", "qwen3.5-plus",
+            cost_saver=True, low_latency=True,
+        )
+        source = (Segment("Put as simply as possible", "", 0, 0, 1000, 100),)
+        with patch.object(client, "_open", return_value=response):
+            result = client.translate_text(source, "English", "简体中文")
+        self.assertEqual(result.segments[0].translation, "尽可能简单地说。")
 
     def test_parser_discards_think_block_before_json(self):
         result = parse_translation(

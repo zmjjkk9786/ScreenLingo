@@ -4,12 +4,17 @@ import base64
 import io
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-from .translation_skill import translation_skill_rules
+from .translation_skill import (
+    target_language_directive,
+    translation_quality_issues,
+    translation_skill_rules,
+)
 
 try:
     import urllib3
@@ -46,6 +51,11 @@ class TranslationResult:
     segments: tuple[Segment, ...]
     detected_language: str = ""
     screen_type: str = "other"
+    quality_repaired: bool = False
+    quality_issues: tuple[str, ...] = ()
+    backend: str = "视觉直译"
+    ocr_ms: int = 0
+    translation_ms: int = 0
 
 
 def _json_from_text(text: str) -> dict[str, Any]:
@@ -160,7 +170,7 @@ class VisionTranslator:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "ScreenLingo/0.8.1",
+            "User-Agent": "ScreenLingo/0.8.2",
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -278,69 +288,8 @@ class VisionTranslator:
             raise RuntimeError("连接成功，但该 API 没有返回可用模型")
         return tuple(models)
 
-    def translate(self, png: bytes, source_language: str, target_language: str) -> TranslationResult:
-        if not self.api_key:
-            raise ValueError("请填写 API Key，或启用本地演示模式")
-        max_segments = 4 if self.low_latency else (8 if self.cost_saver else 14)
-        skill_rules = translation_skill_rules(self.low_latency)
-        context_prompt = self._context_prompt(source_language, target_language)
-        coordinate_rules = (
-            "Subtitle display does not use source coordinates. Set x=0, y=0, width=1000, height=100 "
-            "for every returned block."
-            if self.subtitle_mode
-            else "Coordinates are normalized 0..1000 tight source boxes."
-        )
-        block_layout_rules = (
-            "Keep active blocks separate. "
-            if self.subtitle_mode
-            else "Keep blocks separate and give each one a tight, non-overlapping box covering the complete source block. "
-        )
-        if self.low_latency:
-            prompt = (
-                f"OCR and translate visible text from {source_language} to {target_language}. "
-                f"{skill_rules}{context_prompt} "
-                f"Return at most {max_segments} blocks in reading order as JSON only: "
-                '{"detected_language":"Japanese","screen_type":"menu","segments":[{"source":"ゲームを開始",'
-                '"translation":"Start Game","active":true,"x":0,"y":0,"width":100,"height":40}]}. '
-                f"{coordinate_rules} Omit target-language, decorative "
-                "or unreadable text. Never return ellipsis placeholders. Empty screen: {\"segments\":[]}."
-            )
-        else:
-            prompt = (
-                "You are a senior game, software, dialogue, and prose localization translator with precise screen OCR. "
-                f"Source language: {source_language}. Target language: {target_language}. "
-                f"First transcribe each source block exactly. {skill_rules}{context_prompt} "
-                f"Return at most {max_segments} important visible text blocks in reading order. {block_layout_rules}"
-                "Never use an ellipsis or punctuation-only placeholder as a translation; omit unreadable blocks. "
-                "Return JSON only in this shape, replacing every sample string with the actual result: "
-                '{"detected_language":"Japanese","screen_type":"menu","segments":[{"source":"ゲームを開始",'
-                '"translation":"Start Game","active":true,"x":0,"y":0,"width":100,"height":40}]}. '
-                "screen_type must be menu, visual_novel_dialogue, visual_novel_narration, ui, or other. "
-                "For visual_novel dialogue or narration, mark only the current bright text active=true and "
-                "all faded history active=false. For menus and choices, mark every actionable item active=true. "
-                f"{coordinate_rules} "
-                "Ignore logos, decorative marks, and text already written in the target language. "
-                "If there is no text to translate, return an empty segments array."
-            )
-        image_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
-        payload = {
-            "model": self.model,
-            "temperature": 0.0,
-            "max_tokens": 300 if self.low_latency else (900 if self.cost_saver else 1600),
-            "response_format": {"type": "json_object"},
-            "messages": [{
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {
-                        "url": image_url,
-                        "detail": "low" if self.low_latency else "high",
-                    }},
-                ],
-            }],
-        }
+    def _completion_content(self, payload: dict[str, Any]) -> str:
         if "/zen/go/" in self.api_base or self.model.lower().startswith("kimi-"):
-            # Kimi can otherwise spend the completion budget on a reasoning preamble instead of JSON.
             payload["thinking"] = {"type": "disabled"}
         request = urllib.request.Request(
             self.endpoint,
@@ -355,7 +304,7 @@ class VisionTranslator:
             detail = exc.read().decode("utf-8", errors="replace")[:500]
             if exc.code == 400 and "/zen/go/" in self.api_base:
                 raise RuntimeError(
-                    f"模型 {self.model} 拒绝了图片输入。请重新检测连接并选择列表中的视觉模型。"
+                    f"模型 {self.model} 拒绝了当前输入。/models 只表示可调用，不保证支持图片。"
                 ) from exc
             raise RuntimeError(f"API 请求失败（HTTP {exc.code}）：{detail}") from exc
         except urllib.error.URLError as exc:
@@ -366,8 +315,243 @@ class VisionTranslator:
             raise RuntimeError("API 响应缺少 choices[0].message.content") from exc
         if isinstance(content, list):
             content = "".join(str(part.get("text", "")) for part in content if isinstance(part, dict))
+        return str(content)
+
+    def _repair_result(
+        self,
+        result: TranslationResult,
+        target_language: str,
+        issues: tuple[str, ...],
+    ) -> TranslationResult:
+        items = [
+            {"index": index, "source": segment.source, "draft": segment.translation}
+            for index, segment in enumerate(result.segments)
+        ]
+        payload = {
+            "model": self.model,
+            "temperature": 0.0,
+            "max_tokens": max(120, min(500, len(items) * 100)),
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are the final quality gate for game localization. Translate from the exact source, "
+                        "not from the draft. Preserve polarity, scope, subject, causality, tense, names and numbers. "
+                        f"{target_language_directive(target_language)} Return JSON only as "
+                        '{"translations":[{"index":0,"translation":"complete corrected text"}]}.'
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {"detected_issues": issues, "items": items}, ensure_ascii=False
+                    ),
+                },
+            ],
+        }
+        data = _json_from_text(self._completion_content(payload))
+        replacements = {
+            int(item["index"]): str(item["translation"]).strip()
+            for item in data.get("translations", [])
+            if isinstance(item, dict) and "index" in item and "translation" in item
+        }
+        repaired_segments = tuple(
+            Segment(
+                segment.source,
+                replacements.get(index, segment.translation),
+                segment.x,
+                segment.y,
+                segment.width,
+                segment.height,
+            )
+            for index, segment in enumerate(result.segments)
+        )
+        remaining = tuple(
+            issue
+            for segment in repaired_segments
+            for issue in translation_quality_issues(segment.source, segment.translation, target_language)
+        )
+        if remaining:
+            raise RuntimeError("翻译 Skill 复核未通过：" + "、".join(dict.fromkeys(remaining)))
+        return TranslationResult(
+            repaired_segments,
+            result.detected_language,
+            result.screen_type,
+            quality_repaired=True,
+            quality_issues=issues,
+        )
+
+    def translate_text(
+        self,
+        segments: tuple[Segment, ...],
+        source_language: str,
+        target_language: str,
+    ) -> TranslationResult:
+        if not self.api_key:
+            raise ValueError("请填写 API Key，或启用本地演示模式")
+        if not segments:
+            return TranslationResult((), source_language, "local_ocr", backend="本地 OCR + 文本翻译")
+        if len(segments) == 1:
+            segment = segments[0]
+            payload = {
+                "model": self.model,
+                "temperature": 0.0,
+                "max_tokens": 120,
+                "messages": [
+                    {
+                        "role": "system",
+                        "content": (
+                            f"{translation_skill_rules(self.low_latency)} "
+                            f"{target_language_directive(target_language)} "
+                            "The user message is exact local OCR from the active game line. "
+                            "Output only its complete translation, with no JSON, label, quotation marks, "
+                            "source text, or explanation."
+                        ),
+                    },
+                    {"role": "user", "content": segment.source},
+                ],
+            }
+            started = time.perf_counter()
+            translation = self._completion_content(payload).strip().strip('"')
+            elapsed_ms = round((time.perf_counter() - started) * 1000)
+            issues = translation_quality_issues(segment.source, translation, target_language)
+            if issues == ("译文疑似被截断",):
+                # OCR can miss a tiny decorative ellipsis while the language model
+                # restores it from the sentence's tone.  Finish that output with a
+                # normal sentence mark and re-run every deterministic quality gate.
+                translation = re.sub(r"(?:\.{3}|…+)\s*$", "。", translation).strip()
+                issues = translation_quality_issues(segment.source, translation, target_language)
+            if issues:
+                raise RuntimeError("翻译 Skill 复核未通过：" + "、".join(issues))
+            result = TranslationResult(
+                (Segment(
+                    segment.source, translation, segment.x, segment.y,
+                    segment.width, segment.height,
+                ),),
+                source_language,
+                "local_ocr",
+                backend="本地 OCR + 文本翻译",
+                translation_ms=elapsed_ms,
+            )
+            self._remember_context(result)
+            return result
+        items = [{"index": index, "source": item.source} for index, item in enumerate(segments)]
+        payload = {
+            "model": self.model,
+            "temperature": 0.0,
+            "max_tokens": max(160, min(700, len(items) * 110)),
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {
+                    "role": "system",
+                    "content": (
+                        f"{translation_skill_rules(self.low_latency)} "
+                        f"{target_language_directive(target_language)} The source text is exact local OCR. "
+                        "Return JSON only as "
+                        '{"translations":[{"index":0,"translation":"complete target text"}]}.'
+                    ),
+                },
+                {"role": "user", "content": json.dumps({"items": items}, ensure_ascii=False)},
+            ],
+        }
+        started = time.perf_counter()
+        data = _json_from_text(self._completion_content(payload))
+        elapsed_ms = round((time.perf_counter() - started) * 1000)
+        replacements = {
+            int(item["index"]): str(item["translation"]).strip()
+            for item in data.get("translations", [])
+            if isinstance(item, dict) and "index" in item and "translation" in item
+        }
+        if len(replacements) != len(segments):
+            raise RuntimeError("文本翻译模型未返回完整句子")
+        translated = tuple(
+            Segment(
+                segment.source, replacements[index], segment.x, segment.y,
+                segment.width, segment.height,
+            )
+            for index, segment in enumerate(segments)
+        )
+        issues = tuple(
+            issue
+            for segment in translated
+            for issue in translation_quality_issues(segment.source, segment.translation, target_language)
+        )
+        if issues:
+            raise RuntimeError("翻译 Skill 复核未通过：" + "、".join(dict.fromkeys(issues)))
+        result = TranslationResult(
+            translated,
+            source_language,
+            "local_ocr",
+            backend="本地 OCR + 文本翻译",
+            translation_ms=elapsed_ms,
+        )
+        self._remember_context(result)
+        return result
+
+    def translate(self, png: bytes, source_language: str, target_language: str) -> TranslationResult:
+        if not self.api_key:
+            raise ValueError("请填写 API Key，或启用本地演示模式")
+        max_segments = 4 if self.low_latency else (8 if self.cost_saver else 14)
+        skill_rules = translation_skill_rules(self.low_latency)
+        target_directive = target_language_directive(target_language)
+        context_prompt = self._context_prompt(source_language, target_language)
+        coordinate_rules = (
+            "Subtitle display does not use source coordinates. Set x=0, y=0, width=1000, height=100 "
+            "for every returned block."
+            if self.subtitle_mode
+            else "Coordinates are normalized 0..1000 tight source boxes."
+        )
+        block_layout_rules = (
+            "Keep active blocks separate. "
+            if self.subtitle_mode
+            else "Keep blocks separate and give each one a tight, non-overlapping box covering the complete source block. "
+        )
+        chinese_example = (
+            " Meaning example only: I couldn't breathe, but I still felt pain. => "
+            "我无法呼吸，却依然感到疼痛。"
+            if target_language == "简体中文" else ""
+        )
+        prompt = (
+            f"{skill_rules} Source-language setting: {source_language}. Required target: {target_language}. "
+            f"{target_directive}{chinese_example} "
+            f"Read at most {max_segments} complete important blocks in reading order. {block_layout_rules}"
+            "For visual-novel dialogue or narration, active=true only for the current bright line; faded history "
+            "must be omitted. For menus and choices, active=true for every actionable item. "
+            f"{coordinate_rules}{context_prompt} Ignore decorative marks and already-target-language text. "
+            "Return JSON only, replacing every placeholder with the complete result: "
+            '{"detected_language":"English","screen_type":"visual_novel_narration","segments":['
+            '{"source":"exact visible source","translation":"complete target translation","active":true,'
+            '"x":0,"y":0,"width":1000,"height":100}]}. Empty screen: {"segments":[]}.'
+        )
+        image_url = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+        payload = {
+            "model": self.model,
+            "temperature": 0.0,
+            "max_tokens": 320 if self.low_latency else (700 if self.cost_saver else 1100),
+            "response_format": {"type": "json_object"},
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_url, "detail": "high"}},
+                ],
+            }],
+        }
         try:
-            result = parse_translation(str(content))
+            result = parse_translation(self._completion_content(payload))
+            issues = tuple(
+                issue
+                for segment in result.segments
+                for issue in translation_quality_issues(segment.source, segment.translation, target_language)
+            )
+            if result.screen_type in {"visual_novel_dialogue", "visual_novel_narration"}:
+                if any(re.search(r"[A-Za-z0-9]\s*$", segment.source) for segment in result.segments):
+                    issues += ("OCR 原文疑似被截断",)
+            if any("原文疑似被截断" in issue for issue in issues):
+                raise RuntimeError("视觉 OCR 未读完当前台词；请缩小选区或更换视觉模型")
+            if issues and result.segments:
+                result = self._repair_result(result, target_language, tuple(dict.fromkeys(issues)))
             self._remember_context(result)
             return result
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
