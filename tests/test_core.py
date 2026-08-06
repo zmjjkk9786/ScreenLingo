@@ -18,7 +18,14 @@ from screenlingo.capture import (
     visual_signature,
 )
 from screenlingo.config import AppConfig, CURRENT_SCHEMA_VERSION, protect_api_key, unprotect_api_key
-from screenlingo.local_ocr import OCRLine, _ocr_entries, select_active_lines
+from screenlingo.local_ocr import (
+    LocalOCREngine,
+    OCRLine,
+    _ocr_entries,
+    normalized_focus_box,
+    pixel_focus_box,
+    select_active_lines,
+)
 from screenlingo.overlay import TranslationOverlay
 from screenlingo.translation_skill import (
     target_language_directive,
@@ -32,7 +39,9 @@ from screenlingo.ui import (
     effective_interval,
     effective_request_timeout,
     effective_visual_model,
+    frame_cache_allowed,
     force_on_realtime_start,
+    focused_ocr_needs_full_scan,
     lru_get,
     lru_put,
     normalize_ocr_text,
@@ -252,6 +261,14 @@ class CaptureTests(unittest.TestCase):
         )
         self.assertIn("目标中文中出现日文假名", issues)
         self.assertIn("否定极性可能丢失", issues)
+        self.assertIn(
+            "译文疑似遗漏分句",
+            translation_quality_issues(
+                "But everything else was scorched... Reduced to ash.",
+                "化为灰烬。",
+                "简体中文",
+            ),
+        )
         self.assertEqual(
             translation_quality_issues(
                 "I couldn't breathe, but I still felt pain.",
@@ -270,6 +287,11 @@ class CaptureTests(unittest.TestCase):
         lru_put(cache, "c", 3, limit=2)
         self.assertEqual(tuple(cache), ("a", "c"))
 
+    def test_local_ocr_never_uses_collision_prone_frame_cache(self):
+        self.assertFalse(frame_cache_allowed(local_ocr=True, mock_mode=False))
+        self.assertTrue(frame_cache_allowed(local_ocr=False, mock_mode=False))
+        self.assertTrue(frame_cache_allowed(local_ocr=True, mock_mode=True))
+
     def test_local_ocr_discards_faded_history_and_keeps_wrapped_active_lines(self):
         lines = (
             OCRLine("old history", 0, 10, 200, 30, 0.99, 11.0),
@@ -279,6 +301,14 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(
             [line.text for line in select_active_lines(lines)],
             ["current line one", "current line two"],
+        )
+        softened_focus = (
+            OCRLine("previous", 0, 10, 200, 30, 0.99, 128.4),
+            OCRLine("current", 0, 60, 240, 30, 0.98, 172.1),
+        )
+        self.assertEqual(
+            [line.text for line in select_active_lines(softened_focus)],
+            ["current"],
         )
 
     def test_rapidocr_3_and_legacy_results_share_one_adapter(self):
@@ -291,6 +321,76 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(
             _ocr_entries(SimpleNamespace(boxes=None, txts=None, scores=None), "rapidocr-3"),
             (),
+        )
+
+    def test_adaptive_focus_band_keeps_full_width_and_room_for_next_line(self):
+        lines = (OCRLine("current", 250, 300, 220, 28, 0.98, 30.0),)
+        normalized = normalized_focus_box(lines, 720, 405)
+        self.assertEqual(normalized[0], 0)
+        self.assertEqual(normalized[2], 1000)
+        pixels = pixel_focus_box(normalized, 1440, 810)
+        self.assertEqual(pixels[0], 0)
+        self.assertEqual(pixels[2], 1440)
+        self.assertLess(pixels[1], 600)
+        self.assertEqual(pixels[3], 810)
+
+    def test_focused_ocr_retries_full_frame_on_miss_or_stale_text(self):
+        line = OCRLine("That was ten years ago.", 0, 20, 200, 30, 0.98, 30.0)
+        self.assertTrue(focused_ocr_needs_full_scan((), "old", 8.0, 4.0))
+        self.assertTrue(focused_ocr_needs_full_scan(
+            (line,), "That was ten years ago…", 8.0, 4.0
+        ))
+        self.assertFalse(focused_ocr_needs_full_scan(
+            (line,), "Another sentence", 8.0, 4.0
+        ))
+        self.assertFalse(focused_ocr_needs_full_scan(
+            (line,), "That was ten years ago…", 2.0, 4.0
+        ))
+
+    def test_local_ocr_focus_crop_preserves_full_frame_coordinates(self):
+        import cv2
+        import numpy as np
+
+        engine = LocalOCREngine.__new__(LocalOCREngine)
+        engine.cv2 = cv2
+        engine.np = np
+        engine.backend = "rapidocr-legacy"
+        engine.engine = lambda image, use_cls=False: (([
+            ([[5, 6], [25, 6], [25, 16], [5, 16]], "text", 0.99),
+        ], {}))
+        image = np.full((100, 120, 3), 220, dtype=np.uint8)
+        ok, encoded = cv2.imencode(".png", image)
+        self.assertTrue(ok)
+        lines, _elapsed = engine.recognize(
+            encoded.tobytes(), focus_box=(20, 30, 80, 70)
+        )
+        self.assertEqual((lines[0].x, lines[0].y), (25, 36))
+
+    def test_large_focus_crop_scales_boxes_back_to_full_frame(self):
+        import cv2
+        import numpy as np
+
+        engine = LocalOCREngine.__new__(LocalOCREngine)
+        engine.cv2 = cv2
+        engine.np = np
+        engine.backend = "rapidocr-legacy"
+
+        def fake_ocr(image, use_cls=False):
+            self.assertEqual(image.shape[1], 560)
+            return ([
+                ([[56, 28], [112, 28], [112, 56], [56, 56]], "scaled", 0.99),
+            ], {})
+
+        engine.engine = fake_ocr
+        image = np.full((405, 720, 3), 220, dtype=np.uint8)
+        ok, encoded = cv2.imencode(".png", image)
+        self.assertTrue(ok)
+        lines, _elapsed = engine.recognize(
+            encoded.tobytes(), focus_box=(0, 20, 720, 220)
+        )
+        self.assertEqual(
+            (lines[0].x, lines[0].y, lines[0].width, lines[0].height),
+            (72, 56, 73, 37),
         )
 
     def test_translation_error_retries_twice_then_pauses_realtime_loop(self):
@@ -605,6 +705,35 @@ class TranslationTests(unittest.TestCase):
         self.assertLessEqual(payload["max_tokens"], 180)
         self.assertEqual(result.backend, "本地 OCR + 文本翻译")
         self.assertEqual(result.segments[0].translation, "于是，除了我的身体之外，一切都消亡了。")
+
+    def test_local_ocr_text_path_repairs_an_omitted_clause_from_source(self):
+        draft = FakeResponse(json.dumps({"choices": [{"message": {
+            "content": "化为灰烬。"
+        }}]}).encode())
+        repaired = FakeResponse(json.dumps({"choices": [{"message": {"content": json.dumps({
+            "translations": [{
+                "index": 0,
+                "translation": "但除此之外的一切都被烧焦了……化为灰烬。",
+            }]
+        })}}]}).encode())
+        client = VisionTranslator(
+            "https://example.test/zen/go/v1", "secret", "qwen3.5-plus",
+            cost_saver=True, low_latency=True,
+        )
+        source = (Segment(
+            "But everything else was scorched... Reduced to ash.",
+            "", 0, 0, 1000, 100,
+        ),)
+        with patch.object(client, "_open", side_effect=[draft, repaired]) as open_request:
+            result = client.translate_text(source, "English", "简体中文")
+        self.assertEqual(open_request.call_count, 2)
+        self.assertTrue(result.quality_repaired)
+        self.assertIn("译文疑似遗漏分句", result.quality_issues)
+        self.assertEqual(result.backend, "本地 OCR + 文本翻译")
+        self.assertEqual(
+            result.segments[0].translation,
+            "但除此之外的一切都被烧焦了……化为灰烬。",
+        )
 
     def test_local_ocr_direct_path_finishes_model_only_ellipsis(self):
         response = FakeResponse(json.dumps({"choices": [{"message": {

@@ -7,7 +7,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from . import __version__
@@ -60,6 +60,7 @@ class TranslationResult:
     backend: str = "视觉直译"
     ocr_ms: int = 0
     translation_ms: int = 0
+    ocr_mode: str = ""
 
 
 def _json_from_text(text: str) -> dict[str, Any]:
@@ -397,6 +398,10 @@ class VisionTranslator:
             result.screen_type,
             quality_repaired=True,
             quality_issues=issues,
+            backend=result.backend,
+            ocr_ms=result.ocr_ms,
+            translation_ms=result.translation_ms,
+            ocr_mode=result.ocr_mode,
         )
 
     def translate_text(
@@ -442,8 +447,6 @@ class VisionTranslator:
                 # normal sentence mark and re-run every deterministic quality gate.
                 translation = re.sub(r"(?:\.{3}|…+)\s*$", "。", translation).strip()
                 issues = translation_quality_issues(segment.source, translation, target_language)
-            if issues:
-                raise RuntimeError("翻译 Skill 复核未通过：" + "、".join(issues))
             result = TranslationResult(
                 (Segment(
                     segment.source, translation, segment.x, segment.y,
@@ -454,6 +457,15 @@ class VisionTranslator:
                 backend="本地 OCR + 文本翻译",
                 translation_ms=elapsed_ms,
             )
+            if issues:
+                repair_started = time.perf_counter()
+                result = self._repair_result(result, target_language, issues)
+                result = replace(
+                    result,
+                    translation_ms=elapsed_ms + round(
+                        (time.perf_counter() - repair_started) * 1000
+                    ),
+                )
             self._remember_context(result)
             return result
         items = [{"index": index, "source": item.source} for index, item in enumerate(segments)]
@@ -499,8 +511,6 @@ class VisionTranslator:
             for segment in translated
             for issue in translation_quality_issues(segment.source, segment.translation, target_language)
         )
-        if issues:
-            raise RuntimeError("翻译 Skill 复核未通过：" + "、".join(dict.fromkeys(issues)))
         result = TranslationResult(
             translated,
             source_language,
@@ -508,6 +518,16 @@ class VisionTranslator:
             backend="本地 OCR + 文本翻译",
             translation_ms=elapsed_ms,
         )
+        if issues:
+            repair_started = time.perf_counter()
+            unique_issues = tuple(dict.fromkeys(issues))
+            result = self._repair_result(result, target_language, unique_issues)
+            result = replace(
+                result,
+                translation_ms=elapsed_ms + round(
+                    (time.perf_counter() - repair_started) * 1000
+                ),
+            )
         self._remember_context(result)
         return result
 

@@ -7,6 +7,7 @@ test, not part of the normal GUI startup path.
 from __future__ import annotations
 
 import argparse
+import statistics
 import sys
 import time
 from pathlib import Path
@@ -19,7 +20,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from screenlingo import __version__
 from screenlingo.capture import capture_region, find_window_region
 from screenlingo.config import AppConfig, api_key_from_environment
-from screenlingo.local_ocr import LocalOCREngine
+from screenlingo.local_ocr import LocalOCREngine, normalized_focus_box, pixel_focus_box
 from screenlingo.translator import Segment, VisionTranslator
 from screenlingo.ui import effective_image_dimension, effective_request_timeout
 
@@ -70,22 +71,28 @@ def main() -> int:
         action="store_true",
         help="stop after local OCR without sending recognized text to the API",
     )
+    parser.add_argument(
+        "--benchmark-focus",
+        action="store_true",
+        help="run a second OCR pass on the learned adaptive text band",
+    )
     args = parser.parse_args()
     config = AppConfig.load()
     if args.model:
         config.model = args.model.strip()
     if args.max_dimension:
         config.max_image_dimension = max(320, min(4096, args.max_dimension))
-    api_key = api_key_from_environment() or config.load_saved_api_key()
-    if not api_key:
-        print("SKIP: no API key is available in the environment or encrypted config")
-        return 2
-
-    translator = _translator(config, api_key)
     print(
         f"ScreenLingo {__version__} | API host={urlsplit(config.api_base).netloc} | "
         f"model={config.model}"
     )
+    translator = None
+    if args.models or args.text or not args.ocr_only:
+        api_key = api_key_from_environment() or config.load_saved_api_key()
+        if not api_key:
+            print("SKIP: no API key is available in the environment or encrypted config")
+            return 2
+        translator = _translator(config, api_key)
     if args.models:
         models = translator.list_models()
         print(f"MODELS ({len(models)}): " + ", ".join(models))
@@ -163,6 +170,26 @@ def main() -> int:
     if not utterance:
         print("SKIP: no active text was recognized in the configured region")
         return 3
+    if args.benchmark_focus:
+        normalized = normalized_focus_box(lines, frame.width, frame.height)
+        focus = pixel_focus_box(normalized, frame.width, frame.height)
+        focus_samples = []
+        focused_lines = ()
+        for _ in range(5):
+            focused_lines, focused_ms = engine.recognize(
+                frame.png,
+                limit=4 if config.low_latency else 8,
+                focus_box=focus,
+            )
+            focus_samples.append(focused_ms)
+        focused_text = " ".join(
+            line.text.strip() for line in focused_lines if line.text.strip()
+        )
+        print(
+            f"FOCUS box={focus} | OCR samples={focus_samples} ms | "
+            f"median={round(statistics.median(focus_samples))} ms | "
+            f"source={focused_text or '<empty>'}"
+        )
     if args.ocr_only:
         print(f"SOURCE: {utterance}")
         print("PASS: OCR only; no text was sent to the API")

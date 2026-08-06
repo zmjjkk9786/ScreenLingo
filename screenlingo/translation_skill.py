@@ -35,6 +35,9 @@ _KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff]")
 _CJK_RE = re.compile(r"[\u3400-\u9fff]")
 _LATIN_WORD_RE = re.compile(r"[A-Za-z]{2,}")
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
+_ENGLISH_CLAUSE_BOUNDARY_RE = re.compile(
+    r"(?:\.{2,}|[;:!?]|,\s+(?:but|and|so|yet|because)\b)", re.IGNORECASE
+)
 _ENGLISH_NEGATION_RE = re.compile(
     r"\b(?:no|not|never|neither|nor|nothing|nobody|nowhere|without|cannot|can't|couldn't|"
     r"didn't|doesn't|don't|hadn't|hasn't|haven't|isn't|mustn't|shouldn't|wasn't|weren't|won't|wouldn't)\b",
@@ -88,6 +91,19 @@ def translation_quality_issues(source: str, translation: str, target_language: s
     if chinese_target and _ENGLISH_NEGATION_RE.search(source):
         if not any(marker in translation for marker in _CHINESE_NEGATION_MARKERS):
             issues.append("否定极性可能丢失")
+
+    # A frequent fast-model failure is keeping only the final clause. Limit the
+    # heuristic to explicit multi-clause English so terse but valid translations
+    # of ordinary one-clause dialogue are not rejected.
+    english_words = _LATIN_WORD_RE.findall(source)
+    if (
+        chinese_target
+        and len(english_words) >= 6
+        and _ENGLISH_CLAUSE_BOUNDARY_RE.search(source)
+    ):
+        minimum_cjk = max(4, (len(english_words) * 3 + 4) // 5)
+        if len(_CJK_RE.findall(translation)) < minimum_cjk:
+            issues.append("译文疑似遗漏分句")
 
     for number in _NUMBER_RE.findall(source):
         if number not in translation:
