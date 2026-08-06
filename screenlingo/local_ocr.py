@@ -28,6 +28,19 @@ def select_active_lines(lines: tuple[OCRLine, ...], limit: int = 8) -> tuple[OCR
     return tuple(sorted(active, key=lambda line: (line.y, line.x))[-limit:])
 
 
+def _ocr_entries(raw_result, backend: str):
+    """Normalize RapidOCR 3 objects and legacy `(items, timing)` tuples."""
+    if backend == "rapidocr-3":
+        boxes = getattr(raw_result, "boxes", None)
+        texts = getattr(raw_result, "txts", None)
+        scores = getattr(raw_result, "scores", None)
+        if boxes is None or texts is None or scores is None:
+            return ()
+        return tuple(zip(boxes, texts, scores))
+    legacy_result, _timing = raw_result
+    return tuple(legacy_result or ())
+
+
 class LocalOCREngine:
     """Lazy RapidOCR wrapper so visual-only installs keep working."""
 
@@ -35,7 +48,6 @@ class LocalOCREngine:
         try:
             import cv2
             import numpy as np
-            from rapidocr_onnxruntime import RapidOCR
         except ImportError as exc:
             raise RuntimeError(
                 "本地 OCR 组件未安装：请运行 python -m pip install -r requirements.txt，"
@@ -48,11 +60,32 @@ class LocalOCREngine:
         # several thousand pixels wide and takes seconds on CPU.  Bound the long
         # side instead and skip orientation classification: games render upright
         # text, so this keeps the same recognition result at a fraction of the cost.
-        self.engine = RapidOCR(
-            det_limit_type="max",
-            det_limit_side_len=960,
-            use_cls=False,
-        )
+        try:
+            from rapidocr import RapidOCR
+
+            self.engine = RapidOCR(params={
+                "Global.use_cls": False,
+                "Global.log_level": "warning",
+                "Det.limit_type": "max",
+                "Det.limit_side_len": 960,
+            })
+            self.backend = "rapidocr-3"
+        except ImportError:
+            try:
+                # Keep existing 0.8.x environments usable during migration.
+                from rapidocr_onnxruntime import RapidOCR
+
+                self.engine = RapidOCR(
+                    det_limit_type="max",
+                    det_limit_side_len=960,
+                    use_cls=False,
+                )
+                self.backend = "rapidocr-legacy"
+            except ImportError as exc:
+                raise RuntimeError(
+                    "本地 OCR 组件未安装：请运行 python -m pip install -r requirements.txt，"
+                    "或取消‘本地 OCR’"
+                ) from exc
 
     def warm_up(self) -> None:
         """Run detector and recognizer once so the first F9 is not an ONNX cold start."""
@@ -77,7 +110,8 @@ class LocalOCREngine:
         image = self.cv2.imdecode(array, self.cv2.IMREAD_COLOR)
         if image is None:
             raise RuntimeError("本地 OCR 无法解码截图")
-        result, _timing = self.engine(image)
+        raw_result = self.engine(image, use_cls=False)
+        result = _ocr_entries(raw_result, self.backend)
         image_height, image_width = image.shape[:2]
         lines: list[OCRLine] = []
         for item in result or ():

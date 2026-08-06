@@ -1,12 +1,16 @@
 # Python-generated files
 __pycache__/
 *.py[cod]
-
-# Local test and editor state
+.venv/
 .pytest_cache/
 .mypy_cache/
+
+# Build and local tooling state
+dist/
+build/
 .vscode/
 .idea/
+*.log
 
-# ScreenLingo user credentials and runtime configuration live outside this repository.
+# User credentials and runtime configuration live outside this repository.
 config.json

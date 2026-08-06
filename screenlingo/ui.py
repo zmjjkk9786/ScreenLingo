@@ -9,6 +9,7 @@ from collections import OrderedDict
 from dataclasses import replace
 from tkinter import messagebox, ttk
 
+from . import __version__
 from .capture import capture_region, frame_difference
 from .config import AppConfig, api_key_from_environment, protect_api_key
 from .local_ocr import LocalOCREngine
@@ -24,6 +25,7 @@ CACHE_LIMIT = 32
 TOGGLE_HOTKEY = "F8"
 CAPTURE_HOTKEY = "F9"
 MOVE_HOTKEY = "F10"
+MAX_AUTOMATIC_FAILURES = 2
 
 
 def acquire_instance_mutex():
@@ -97,6 +99,13 @@ def effective_image_dimension(configured: int, cost_saver: bool, low_latency: bo
     return min(configured, 1280) if cost_saver else configured
 
 
+def effective_request_timeout(low_latency: bool) -> float:
+    # A realtime overlay cannot leave the user waiting for the transport's usual
+    # 45-second default. Fifteen seconds still covers a cold model start while
+    # allowing the automatic recovery loop to take over promptly.
+    return 15.0 if low_latency else 30.0
+
+
 def lru_get(cache: OrderedDict, key):
     value = cache.get(key)
     if value is not None:
@@ -163,7 +172,7 @@ class RegionSelector:
 class ScreenLingoApp:
     def __init__(self, root: tk.Tk):
         self.root = root
-        self.root.title("ScreenLingo · 实时画面翻译")
+        self.root.title(f"ScreenLingo {__version__} · 实时画面翻译")
         self.root.geometry("720x825")
         self.root.minsize(680, 790)
         self.config = AppConfig.load()
@@ -189,6 +198,7 @@ class ScreenLingoApp:
         self.request_generation = 0
         self.refresh_after_busy = False
         self.stale_results_discarded = 0
+        self.consecutive_failures = 0
         self.overlay = TranslationOverlay(root)
         self.hotkeys = GlobalHotkeys(
             root,
@@ -233,10 +243,8 @@ class ScreenLingoApp:
                 if self.ocr_engine is None:
                     self.ocr_engine = LocalOCREngine()
                     self.ocr_engine.warm_up()
-        except Exception:
-            # The normal translation path reports the actionable dependency error.
-            # Warm-up is deliberately silent so startup remains usable.
-            return
+        except Exception as exc:
+            self.worker_results.put(("ocr_warmup_error", exc))
 
     def _variables(self) -> None:
         c = self.config
@@ -394,6 +402,7 @@ class ScreenLingoApp:
         self.request_generation += 1
         self.refresh_after_busy = False
         self.stale_results_discarded = 0
+        self.consecutive_failures = 0
         self.overlay.hide()
         self.last_result = None
         self.last_signature = None
@@ -497,7 +506,7 @@ class ScreenLingoApp:
         )
         self.overlay.set_region(c.region_x, c.region_y, c.region_width, c.region_height)
 
-    def _sync_config(self) -> None:
+    def _sync_config(self, persist: bool = True) -> None:
         c = self.config
         c.api_base = self.api_base.get().strip()
         selected_model = self.model.get().strip()
@@ -528,7 +537,8 @@ class ScreenLingoApp:
         else:
             c.api_key_encrypted = ""
             self._saved_api_key_value = ""
-        c.save()
+        if persist:
+            c.save()
 
     def toggle_running(self, from_hotkey: bool = False) -> None:
         if not self.running:
@@ -552,6 +562,7 @@ class ScreenLingoApp:
             active=True if self.running else None,
         )
         if self.running:
+            self.consecutive_failures = 0
             force = force_on_realtime_start(self.has_translation, self.last_signature)
             if not force:
                 self.last_request_at = time.monotonic()
@@ -632,6 +643,12 @@ class ScreenLingoApp:
                 self._finish_connection_success(*payload)
             elif kind == "connection_error":
                 self._finish_connection_error(payload)
+            elif kind == "ocr_warmup_error":
+                if self.config.local_ocr:
+                    self._set_status(
+                        f"本地 OCR 初始化失败：{payload} · 可重新安装依赖或关闭本地 OCR",
+                        active=False,
+                    )
             else:
                 request_id, error = payload
                 if request_id != self.request_generation:
@@ -677,7 +694,7 @@ class ScreenLingoApp:
             self._set_status("请先重新选择翻译区域", active=False)
             return
         try:
-            self._sync_config()
+            self._sync_config(persist=False)
         except (OSError, ValueError, tk.TclError) as exc:
             self._set_status(f"设置错误：{exc}", active=False)
             return
@@ -728,7 +745,11 @@ class ScreenLingoApp:
                 if cached_result is not None:
                     self.worker_results.put(("success", (request_id, cached_result, difference, True, 0)))
                     return
-            translator = MockTranslator() if c.mock_mode else self._get_translator()
+            translator = (
+                MockTranslator()
+                if c.mock_mode
+                else self._get_translator(timeout=effective_request_timeout(c.low_latency))
+            )
             api_started = time.perf_counter()
             if c.local_ocr and not c.mock_mode:
                 self.worker_results.put(("ocr", request_id))
@@ -811,6 +832,7 @@ class ScreenLingoApp:
     ) -> None:
         self.busy = False
         self.refresh_after_busy = False
+        self.consecutive_failures = 0
         self.last_result = result
         self.last_result_empty = not bool(result.segments)
         self.has_translation = bool(result.segments)
@@ -867,17 +889,37 @@ class ScreenLingoApp:
         elif stale_retry:
             self.root.after(0, lambda: self.capture_once(force=True, stale_retry=False))
 
+    def _retry_failed_request(self) -> None:
+        if self.running and not self.busy:
+            self.capture_once(force=True)
+
     def _finish_error(self, error: Exception) -> None:
         self.busy = False
-        self.running = False
+        self.refresh_after_busy = False
         self.last_result_empty = False
+        self.consecutive_failures += 1
+        if hasattr(self, "config") and not self.config.mock_mode:
+            self.api_connection.set(f"翻译请求失败：{error}")
+        if self.running and self.consecutive_failures <= MAX_AUTOMATIC_FAILURES:
+            self._restore_overlay_after_capture()
+            retry_delay = 0.5 * (2 ** (self.consecutive_failures - 1))
+            # Normal scheduler captures use change detection and would skip the
+            # unchanged frame that just failed. Force the retry instead.
+            self.last_request_at = time.monotonic() + retry_delay
+            self.root.after(round(retry_delay * 1000), self._retry_failed_request)
+            retained = "，已保留上一条译文" if self.has_translation else ""
+            self._set_status(
+                f"翻译暂时失败（{self.consecutive_failures}/{MAX_AUTOMATIC_FAILURES + 1}）："
+                f"{error}{retained} · 将自动重试",
+                active=False,
+            )
+            return
+        self.running = False
         self.overlay.hide()
         self.has_translation = False
         self.start_button.configure(text=f"开始实时翻译  {TOGGLE_HOTKEY}")
         self.root.deiconify()
         self.root.lift()
-        if hasattr(self, "config") and not self.config.mock_mode:
-            self.api_connection.set(f"翻译请求失败：{error}")
         self._set_status(f"翻译已暂停：{error}", active=False)
 
     def close(self) -> None:

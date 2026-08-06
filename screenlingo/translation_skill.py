@@ -82,8 +82,6 @@ def translation_quality_issues(source: str, translation: str, target_language: s
         if stray_words:
             issues.append("中文译文中夹杂疑似截断的英文")
 
-    if re.search(r"[A-Za-z](?:\.{3}|…)\s*$", source):
-        issues.append("OCR 原文疑似被截断")
     if re.search(r"(?:\.{3}|…)\s*$", translation) and not re.search(r"(?:\.{3}|…)\s*$", source):
         issues.append("译文疑似被截断")
 
