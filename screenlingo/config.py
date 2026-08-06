@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import ctypes
 import json
+import math
 import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -11,6 +12,37 @@ from ctypes import wintypes
 
 APP_DIR = Path(os.environ.get("APPDATA", Path.home())) / "ScreenLingo"
 CONFIG_PATH = APP_DIR / "config.json"
+CURRENT_SCHEMA_VERSION = 10
+NETWORK_MODES = ("自动（代理失败后直连）", "直连（忽略系统代理）", "手动代理")
+OVERLAY_MODES = ("原位覆盖", "底部字幕")
+
+
+def _number(value, default, minimum, maximum, caster):
+    try:
+        parsed = caster(value)
+    except (TypeError, ValueError, OverflowError):
+        parsed = default
+    if isinstance(parsed, float) and not math.isfinite(parsed):
+        parsed = default
+    return max(minimum, min(maximum, parsed))
+
+
+def _boolean(value, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "off", ""}:
+            return False
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
+
+
+def _text(value, default: str) -> str:
+    return value.strip() if isinstance(value, str) and value.strip() else default
 
 
 class _DataBlob(ctypes.Structure):
@@ -66,7 +98,7 @@ def unprotect_api_key(value: str) -> str:
 
 @dataclass
 class AppConfig:
-    schema_version: int = 9
+    schema_version: int = CURRENT_SCHEMA_VERSION
     api_base: str = "https://api.openai.com/v1"
     model: str = "gpt-4.1-mini"
     network_mode: str = "自动（代理失败后直连）"
@@ -97,6 +129,8 @@ class AppConfig:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (FileNotFoundError, json.JSONDecodeError, OSError):
             return cls()
+        if not isinstance(data, dict):
+            return cls()
         try:
             schema_version = int(data.get("schema_version", 0) or 0)
         except (TypeError, ValueError):
@@ -126,19 +160,68 @@ class AppConfig:
                 data["interval_seconds"] = 0.8
             schema_version = 8
         if schema_version < 9:
-            data["schema_version"] = 9
             data["low_latency"] = True
             try:
                 data["interval_seconds"] = min(0.5, float(data.get("interval_seconds", 0.5)))
             except (TypeError, ValueError):
                 data["interval_seconds"] = 0.5
             data["local_ocr"] = True
-        allowed = cls.__dataclass_fields__.keys()
-        return cls(**{key: value for key, value in data.items() if key in allowed})
+        defaults = cls()
+        return cls(
+            schema_version=CURRENT_SCHEMA_VERSION,
+            api_base=_text(data.get("api_base"), defaults.api_base).rstrip("/"),
+            model=_text(data.get("model"), defaults.model),
+            network_mode=(
+                data.get("network_mode")
+                if data.get("network_mode") in NETWORK_MODES
+                else defaults.network_mode
+            ),
+            proxy_url=data.get("proxy_url", "").strip()
+            if isinstance(data.get("proxy_url", ""), str) else "",
+            source_language=_text(data.get("source_language"), defaults.source_language),
+            target_language=_text(data.get("target_language"), defaults.target_language),
+            interval_seconds=_number(
+                data.get("interval_seconds"), defaults.interval_seconds, 0.25, 10.0, float
+            ),
+            change_threshold=_number(
+                data.get("change_threshold"), defaults.change_threshold, 0.0, 30.0, float
+            ),
+            max_image_dimension=_number(
+                data.get("max_image_dimension"), defaults.max_image_dimension, 640, 4096, int
+            ),
+            region_x=_number(data.get("region_x"), defaults.region_x, -100_000, 100_000, int),
+            region_y=_number(data.get("region_y"), defaults.region_y, -100_000, 100_000, int),
+            region_width=_number(data.get("region_width"), defaults.region_width, 2, 20_000, int),
+            region_height=_number(data.get("region_height"), defaults.region_height, 2, 20_000, int),
+            coordinate_system=(
+                "physical-v1" if data.get("coordinate_system") == "physical-v1" else ""
+            ),
+            overlay_mode=(
+                data.get("overlay_mode")
+                if data.get("overlay_mode") in OVERLAY_MODES else defaults.overlay_mode
+            ),
+            font_size=_number(data.get("font_size"), defaults.font_size, 12, 48, int),
+            auto_minimize=_boolean(data.get("auto_minimize"), defaults.auto_minimize),
+            cost_saver=_boolean(data.get("cost_saver"), defaults.cost_saver),
+            low_latency=_boolean(data.get("low_latency"), defaults.low_latency),
+            local_ocr=_boolean(data.get("local_ocr"), defaults.local_ocr),
+            save_api_key=_boolean(data.get("save_api_key"), defaults.save_api_key),
+            api_key_encrypted=(
+                data.get("api_key_encrypted", "")
+                if isinstance(data.get("api_key_encrypted", ""), str) else ""
+            ),
+            mock_mode=_boolean(data.get("mock_mode"), defaults.mock_mode),
+        )
 
     def save(self, path: Path = CONFIG_PATH) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary = path.with_name(path.name + ".tmp")
+        with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(asdict(self), handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
 
     def load_saved_api_key(self) -> str:
         if not self.save_api_key or not self.api_key_encrypted:

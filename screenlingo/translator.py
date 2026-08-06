@@ -10,6 +10,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from . import __version__
 from .translation_skill import (
     target_language_directive,
     translation_quality_issues,
@@ -142,8 +143,10 @@ class VisionTranslator:
             self._context_language_pair = language_pair
         if not self._context_history:
             return ""
-        source, translation = self._context_history[-1]
-        compact = f"{source[:160]} => {translation[:160]}"
+        compact = " | ".join(
+            f"{source[:120]} => {translation[:120]}"
+            for source, translation in self._context_history[-2:]
+        )
         return (
             " Previous-screen context for continuity only; do not repeat it unless it is still the "
             f"current active text: {compact}"
@@ -170,7 +173,7 @@ class VisionTranslator:
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "ScreenLingo/0.8.2",
+            "User-Agent": f"ScreenLingo/{__version__}",
         }
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -392,18 +395,20 @@ class VisionTranslator:
             raise ValueError("请填写 API Key，或启用本地演示模式")
         if not segments:
             return TranslationResult((), source_language, "local_ocr", backend="本地 OCR + 文本翻译")
+        context_prompt = self._context_prompt(source_language, target_language)
         if len(segments) == 1:
             segment = segments[0]
             payload = {
                 "model": self.model,
                 "temperature": 0.0,
-                "max_tokens": 120,
+                "max_tokens": max(120, min(240, len(segment.source) * 2 + 40)),
                 "messages": [
                     {
                         "role": "system",
                         "content": (
                             f"{translation_skill_rules(self.low_latency)} "
                             f"{target_language_directive(target_language)} "
+                            f"Source-language setting: {source_language}.{context_prompt} "
                             "The user message is exact local OCR from the active game line. "
                             "Output only its complete translation, with no JSON, label, quotation marks, "
                             "source text, or explanation."
@@ -447,7 +452,9 @@ class VisionTranslator:
                     "role": "system",
                     "content": (
                         f"{translation_skill_rules(self.low_latency)} "
-                        f"{target_language_directive(target_language)} The source text is exact local OCR. "
+                        f"{target_language_directive(target_language)} "
+                        f"Source-language setting: {source_language}.{context_prompt} "
+                        "The source text is exact local OCR. "
                         "Return JSON only as "
                         '{"translations":[{"index":0,"translation":"complete target text"}]}.'
                     ),
@@ -545,9 +552,6 @@ class VisionTranslator:
                 for segment in result.segments
                 for issue in translation_quality_issues(segment.source, segment.translation, target_language)
             )
-            if result.screen_type in {"visual_novel_dialogue", "visual_novel_narration"}:
-                if any(re.search(r"[A-Za-z0-9]\s*$", segment.source) for segment in result.segments):
-                    issues += ("OCR 原文疑似被截断",)
             if any("原文疑似被截断" in issue for issue in issues):
                 raise RuntimeError("视觉 OCR 未读完当前台词；请缩小选区或更换视觉模型")
             if issues and result.segments:

@@ -9,9 +9,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.error import URLError
 
+from screenlingo import __version__
 from screenlingo.capture import bgra_to_png, frame_difference, visual_signature
-from screenlingo.config import AppConfig, protect_api_key, unprotect_api_key
-from screenlingo.local_ocr import OCRLine, select_active_lines
+from screenlingo.config import AppConfig, CURRENT_SCHEMA_VERSION, protect_api_key, unprotect_api_key
+from screenlingo.local_ocr import OCRLine, _ocr_entries, select_active_lines
 from screenlingo.overlay import TranslationOverlay
 from screenlingo.translation_skill import (
     target_language_directive,
@@ -23,6 +24,7 @@ from screenlingo.ui import (
     capture_decision,
     effective_image_dimension,
     effective_interval,
+    effective_request_timeout,
     effective_visual_model,
     force_on_realtime_start,
     lru_get,
@@ -243,16 +245,35 @@ class CaptureTests(unittest.TestCase):
             ["current line one", "current line two"],
         )
 
-    def test_translation_error_pauses_realtime_loop(self):
+    def test_rapidocr_3_and_legacy_results_share_one_adapter(self):
+        item = ([[0, 0], [10, 0], [10, 10], [0, 10]], "text", 0.98)
+        modern = SimpleNamespace(
+            boxes=[item[0]], txts=[item[1]], scores=[item[2]]
+        )
+        self.assertEqual(_ocr_entries(modern, "rapidocr-3"), (item,))
+        self.assertEqual(_ocr_entries(([item], {}), "rapidocr-legacy"), (item,))
+        self.assertEqual(
+            _ocr_entries(SimpleNamespace(boxes=None, txts=None, scores=None), "rapidocr-3"),
+            (),
+        )
+
+    def test_translation_error_retries_twice_then_pauses_realtime_loop(self):
         calls = []
         app = SimpleNamespace(
             busy=True,
             running=True,
+            refresh_after_busy=True,
+            consecutive_failures=0,
             last_result_empty=True,
             has_translation=True,
             overlay=SimpleNamespace(hide=lambda: calls.append("hide")),
+            _restore_overlay_after_capture=lambda: calls.append("restore"),
+            _retry_failed_request=lambda: calls.append("retry"),
             start_button=SimpleNamespace(configure=lambda **values: calls.append(values["text"])),
+            api_connection=SimpleNamespace(set=lambda text: calls.append(text)),
+            config=SimpleNamespace(mock_mode=False, interval_seconds=0.5),
             root=SimpleNamespace(
+                after=lambda delay, callback: calls.append(("after", delay, callback)),
                 deiconify=lambda: calls.append("deiconify"),
                 lift=lambda: calls.append("lift"),
             ),
@@ -260,9 +281,31 @@ class CaptureTests(unittest.TestCase):
         )
         ScreenLingoApp._finish_error(app, RuntimeError("model rejected image"))
         self.assertFalse(app.busy)
+        self.assertTrue(app.running)
+        self.assertEqual(app.consecutive_failures, 1)
+        self.assertIn("restore", calls)
+        self.assertTrue(any(call[:2] == ("after", 500) for call in calls if isinstance(call, tuple)))
+        self.assertNotIn("hide", calls)
+        ScreenLingoApp._finish_error(app, RuntimeError("model rejected image"))
+        self.assertTrue(app.running)
+        ScreenLingoApp._finish_error(app, RuntimeError("model rejected image"))
         self.assertFalse(app.running)
         self.assertFalse(app.last_result_empty)
         self.assertIn(("翻译已暂停：model rejected image", False), calls)
+
+    def test_automatic_error_retry_forces_translation_even_on_same_frame(self):
+        calls = []
+        app = SimpleNamespace(
+            running=True,
+            busy=False,
+            capture_once=lambda **kwargs: calls.append(kwargs),
+        )
+        ScreenLingoApp._retry_failed_request(app)
+        self.assertEqual(calls, [{"force": True}])
+
+    def test_realtime_request_timeout_is_bounded(self):
+        self.assertEqual(effective_request_timeout(True), 15.0)
+        self.assertEqual(effective_request_timeout(False), 30.0)
 
 
 class TranslationTests(unittest.TestCase):
@@ -337,7 +380,39 @@ class TranslationTests(unittest.TestCase):
             self.assertEqual(config.change_threshold, 12.0)
             self.assertEqual(config.overlay_mode, "底部字幕")
             self.assertTrue(config.auto_minimize)
-            self.assertEqual(config.schema_version, 9)
+            self.assertEqual(config.schema_version, CURRENT_SCHEMA_VERSION)
+
+    def test_config_repairs_wrong_types_and_out_of_range_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps({
+                "schema_version": 10,
+                "api_base": ["not", "text"],
+                "interval_seconds": "NaN",
+                "change_threshold": -9,
+                "region_width": 0,
+                "font_size": 999,
+                "auto_minimize": "false",
+                "network_mode": "unknown",
+                "api_key_encrypted": 123,
+            }), encoding="utf-8")
+            config = AppConfig.load(path)
+            self.assertEqual(config.api_base, "https://api.openai.com/v1")
+            self.assertEqual(config.interval_seconds, 0.5)
+            self.assertEqual(config.change_threshold, 0.0)
+            self.assertEqual(config.region_width, 2)
+            self.assertEqual(config.font_size, 48)
+            self.assertFalse(config.auto_minimize)
+            self.assertEqual(config.network_mode, "自动（代理失败后直连）")
+            self.assertEqual(config.api_key_encrypted, "")
+
+    def test_config_save_is_atomic_and_leaves_no_temporary_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            AppConfig(model="first").save(path)
+            AppConfig(model="second").save(path)
+            self.assertEqual(AppConfig.load(path).model, "second")
+            self.assertFalse(path.with_name("config.json.tmp").exists())
 
     def test_models_endpoint_from_chat_endpoint(self):
         client = VisionTranslator("https://example.test/v1/chat/completions", "key", "model")
@@ -353,7 +428,7 @@ class TranslationTests(unittest.TestCase):
             request = open_request.call_args.args[0]
             self.assertEqual(request.full_url, "https://example.test/v1/models")
             self.assertEqual(request.headers["Authorization"], "Bearer secret")
-            self.assertEqual(request.headers["User-agent"], "ScreenLingo/0.8.2")
+        self.assertEqual(request.headers["User-agent"], f"ScreenLingo/{__version__}")
 
     def test_cost_saver_limits_translation_response(self):
         response = FakeResponse(
@@ -482,7 +557,8 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(payload["model"], "deepseek-v4-flash")
         self.assertNotIn("image_url", json.dumps(payload))
         self.assertNotIn("response_format", payload)
-        self.assertEqual(payload["max_tokens"], 120)
+        self.assertGreaterEqual(payload["max_tokens"], 120)
+        self.assertLessEqual(payload["max_tokens"], 240)
         self.assertEqual(result.backend, "本地 OCR + 文本翻译")
         self.assertEqual(result.segments[0].translation, "于是，除了我的身体之外，一切都消亡了。")
 
@@ -498,6 +574,34 @@ class TranslationTests(unittest.TestCase):
         with patch.object(client, "_open", return_value=response):
             result = client.translate_text(source, "English", "简体中文")
         self.assertEqual(result.segments[0].translation, "尽可能简单地说。")
+
+    def test_local_ocr_fast_path_uses_previous_screen_context(self):
+        first = FakeResponse(json.dumps({"choices": [{"message": {
+            "content": "远坂，等等。"
+        }}]}).encode())
+        second = FakeResponse(json.dumps({"choices": [{"message": {
+            "content": "她没有回头。"
+        }}]}).encode())
+        client = VisionTranslator(
+            "https://example.test/v1", "secret", "text-model", low_latency=True
+        )
+        with patch.object(client, "_open", side_effect=[first, second]) as open_request:
+            client.translate_text(
+                (Segment("Tohsaka, wait.", "", 0, 0, 1000, 100),), "English", "简体中文"
+            )
+            client.translate_text(
+                (Segment("She did not look back.", "", 0, 0, 1000, 100),), "English", "简体中文"
+            )
+        second_payload = json.loads(open_request.call_args_list[1].args[0].data.decode("utf-8"))
+        system_prompt = second_payload["messages"][0]["content"]
+        self.assertIn("Tohsaka, wait. => 远坂，等等。", system_prompt)
+        self.assertIn("do not repeat it", system_prompt)
+
+    def test_visual_novel_ellipsis_is_not_treated_as_truncated_ocr(self):
+        self.assertEqual(
+            translation_quality_issues("I see...", "我明白了……", "简体中文"),
+            (),
+        )
 
     def test_parser_discards_think_block_before_json(self):
         result = parse_translation(
