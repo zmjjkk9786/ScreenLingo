@@ -2,15 +2,22 @@ from __future__ import annotations
 
 import ctypes
 import queue
+import re
 import threading
 import time
 import tkinter as tk
 from collections import OrderedDict
 from dataclasses import replace
+from difflib import SequenceMatcher
 from tkinter import messagebox, ttk
 
 from . import __version__
-from .capture import capture_region, frame_difference
+from .capture import (
+    capture_region,
+    find_window_region,
+    foreground_window_region,
+    frame_difference,
+)
 from .config import AppConfig, api_key_from_environment, protect_api_key
 from .local_ocr import LocalOCREngine
 from .overlay import GlobalHotkeys, TranslationOverlay
@@ -25,7 +32,10 @@ CACHE_LIMIT = 32
 TOGGLE_HOTKEY = "F8"
 CAPTURE_HOTKEY = "F9"
 MOVE_HOTKEY = "F10"
+OVERLAY_HOTKEY = "F11"
 MAX_AUTOMATIC_FAILURES = 2
+STABILITY_POLL_SECONDS = 0.08
+STABILITY_MAX_POLLS = 3
 
 
 def acquire_instance_mutex():
@@ -120,6 +130,37 @@ def lru_put(cache: OrderedDict, key, value, limit: int = CACHE_LIMIT) -> None:
         cache.popitem(last=False)
 
 
+def normalize_ocr_text(text: str) -> str:
+    return re.sub(r"[\s.…⋯·]+", "", text).casefold()
+
+
+def ocr_text_is_jitter(previous: str, current: str) -> bool:
+    before, after = normalize_ocr_text(previous), normalize_ocr_text(current)
+    if not before or not after:
+        return False
+    if before == after:
+        return True
+    if min(len(before), len(after)) < 8 or abs(len(before) - len(after)) > 1:
+        return False
+    return SequenceMatcher(None, before, after, autojunk=False).ratio() >= 0.96
+
+
+def wait_for_stable_frame(capture, first_frame, threshold: float, sleep=time.sleep):
+    """Wait briefly for typewriter text to settle before paying for OCR/API work."""
+    frame = first_frame
+    waited_ms = 0
+    stability_threshold = max(1.5, min(4.0, threshold * 0.25))
+    for _ in range(STABILITY_MAX_POLLS):
+        sleep(STABILITY_POLL_SECONDS)
+        waited_ms += round(STABILITY_POLL_SECONDS * 1000)
+        newer = capture()
+        difference = frame_difference(frame.signature, newer.signature)
+        frame = newer
+        if difference < stability_threshold:
+            break
+    return frame, waited_ms
+
+
 class RegionSelector:
     def __init__(self, root: tk.Tk, on_selected):
         user32 = ctypes.windll.user32
@@ -173,8 +214,8 @@ class ScreenLingoApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(f"ScreenLingo {__version__} · 实时画面翻译")
-        self.root.geometry("720x825")
-        self.root.minsize(680, 790)
+        self.root.geometry("760x850")
+        self.root.minsize(700, 820)
         self.config = AppConfig.load()
         self.running = False
         self.busy = False
@@ -184,6 +225,10 @@ class ScreenLingoApp:
         self.last_result_empty = False
         self.has_translation = False
         self.last_result = None
+        self.last_ocr_source = ""
+        self.overlay_visible = True
+        self.capture_advanced_visible = False
+        self.bound_window_handle = 0
         self.translation_cache: OrderedDict = OrderedDict()
         self.cache_lock = threading.Lock()
         self.translator_lock = threading.Lock()
@@ -205,6 +250,7 @@ class ScreenLingoApp:
             lambda: self.toggle_running(from_hotkey=True),
             self.capture_now,
             self.toggle_overlay_drag,
+            self.toggle_overlay_visibility,
             self.overlay.scroll_at,
             self._hotkey_registration_finished,
         )
@@ -220,6 +266,7 @@ class ScreenLingoApp:
         self._apply_region_to_overlay()
         self.root.bind_all("<F8>", lambda _: self.toggle_running())
         self.root.bind_all("<F9>", lambda _: self.capture_now())
+        self.root.bind_all("<F11>", lambda _: self.toggle_overlay_visibility())
         self.hotkeys.start()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(250, self._scheduler)
@@ -265,6 +312,8 @@ class ScreenLingoApp:
         self.cost_saver = tk.BooleanVar(value=c.cost_saver)
         self.low_latency = tk.BooleanVar(value=c.low_latency)
         self.local_ocr = tk.BooleanVar(value=c.local_ocr)
+        self.use_window_capture = tk.BooleanVar(value=c.use_window_capture)
+        self.glossary = tk.StringVar(value=c.glossary)
         self.save_api_key = tk.BooleanVar(value=c.save_api_key and bool(saved_api_key))
         self.mock_mode = tk.BooleanVar(value=c.mock_mode)
         self.region_text = tk.StringVar()
@@ -324,29 +373,69 @@ class ScreenLingoApp:
         ttk.Combobox(translate, textvariable=self.mode, values=("原位覆盖", "底部字幕"), state="readonly", width=20).grid(row=1, column=1, sticky="ew", pady=5)
         ttk.Label(translate, text="字号").grid(row=1, column=2, sticky="w", padx=(18, 10), pady=5)
         ttk.Spinbox(translate, from_=12, to=48, textvariable=self.font_size, width=8).grid(row=1, column=3, sticky="w", pady=5)
+        ttk.Label(translate, text="人物/术语表").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=5)
+        ttk.Entry(translate, textvariable=self.glossary).grid(
+            row=2, column=1, columnspan=3, sticky="ew", pady=5
+        )
+        ttk.Label(
+            translate,
+            text="可选：原名=固定译名；人物性别/称呼也可写入，用分号分隔",
+            style="Sub.TLabel",
+        ).grid(row=3, column=1, columnspan=3, sticky="w")
         translate.columnconfigure(1, weight=1)
         translate.columnconfigure(3, weight=1)
 
         capture = ttk.LabelFrame(outer, text=" 捕获区域与频率 ", padding=12)
         capture.pack(fill="x", pady=(12, 0))
         ttk.Label(capture, textvariable=self.region_text).grid(row=0, column=0, columnspan=2, sticky="w")
-        ttk.Button(capture, text="选择区域", command=self.select_region).grid(row=0, column=2, sticky="e")
-        ttk.Label(capture, text="请求间隔（秒）").grid(row=1, column=0, sticky="w", pady=(12, 0))
-        ttk.Spinbox(capture, from_=0.25, to=10.0, increment=0.25, textvariable=self.interval, width=9).grid(row=1, column=1, sticky="w", pady=(12, 0))
-        ttk.Label(capture, text="更新阈值").grid(row=1, column=2, sticky="e", padx=(20, 8), pady=(12, 0))
-        ttk.Spinbox(capture, from_=0.0, to=30.0, increment=0.5, textvariable=self.threshold, width=9).grid(row=1, column=3, sticky="e", pady=(12, 0))
+        ttk.Button(capture, text="绑定前台游戏", command=self.bind_game_window).grid(
+            row=0, column=2, sticky="e", padx=(8, 0)
+        )
+        ttk.Button(capture, text="手动选择区域", command=self.select_region).grid(
+            row=0, column=3, sticky="e", padx=(8, 0)
+        )
+        ttk.Label(
+            capture,
+            text="推荐直接使用默认实时参数；识别异常时再展开调整",
+            style="Sub.TLabel",
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self.capture_advanced_button = ttk.Button(
+            capture, text="显示高级捕获设置", command=self.toggle_capture_advanced
+        )
+        self.capture_advanced_button.grid(row=1, column=3, sticky="e", pady=(8, 0))
+
+        self.capture_advanced_frame = ttk.Frame(capture)
+        self.capture_advanced_frame.grid(
+            row=2, column=0, columnspan=4, sticky="ew", pady=(8, 0)
+        )
+        ttk.Label(self.capture_advanced_frame, text="请求间隔（秒）").grid(
+            row=0, column=0, sticky="w", pady=(4, 0)
+        )
+        ttk.Spinbox(
+            self.capture_advanced_frame, from_=0.25, to=10.0, increment=0.25,
+            textvariable=self.interval, width=9,
+        ).grid(row=0, column=1, sticky="w", pady=(4, 0))
+        ttk.Label(self.capture_advanced_frame, text="更新阈值").grid(
+            row=0, column=2, sticky="e", padx=(20, 8), pady=(4, 0)
+        )
+        ttk.Spinbox(
+            self.capture_advanced_frame, from_=0.0, to=30.0, increment=0.5,
+            textvariable=self.threshold, width=9,
+        ).grid(row=0, column=3, sticky="e", pady=(4, 0))
         ttk.Checkbutton(
-            capture, text="开始后最小化控制面板", variable=self.auto_minimize
-        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(10, 0))
+            self.capture_advanced_frame, text="开始后最小化控制面板", variable=self.auto_minimize
+        ).grid(row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Checkbutton(
-            capture, text="省流模式（缓存、降低图片尺寸并限制输出）", variable=self.cost_saver
-        ).grid(row=2, column=2, columnspan=2, sticky="e", pady=(10, 0))
+            self.capture_advanced_frame, text="省流模式（缓存、降低图片尺寸并限制输出）", variable=self.cost_saver
+        ).grid(row=1, column=2, columnspan=2, sticky="e", pady=(8, 0))
         ttk.Checkbutton(
-            capture, text="实时优先（限制段数与输出，保留高清识别）", variable=self.low_latency
-        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+            self.capture_advanced_frame, text="实时优先（限制段数与输出，保留高清识别）", variable=self.low_latency
+        ).grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Checkbutton(
-            capture, text="本地 OCR + 文本翻译（推荐，更快）", variable=self.local_ocr
-        ).grid(row=3, column=2, columnspan=2, sticky="e", pady=(8, 0))
+            self.capture_advanced_frame, text="本地 OCR + 文本翻译（推荐，更快）", variable=self.local_ocr
+        ).grid(row=2, column=2, columnspan=2, sticky="e", pady=(8, 0))
+        self.capture_advanced_frame.columnconfigure(1, weight=1)
+        self.capture_advanced_frame.grid_remove()
         capture.columnconfigure(1, weight=1)
 
         actions = ttk.Frame(outer)
@@ -354,6 +443,10 @@ class ScreenLingoApp:
         self.start_button = ttk.Button(actions, text=f"开始实时翻译  {TOGGLE_HOTKEY}", style="Accent.TButton", command=self.toggle_running)
         self.start_button.pack(side="left", fill="x", expand=True)
         ttk.Button(actions, text=f"翻译当前画面  {CAPTURE_HOTKEY}", command=self.capture_now).pack(side="left", padx=(10, 0))
+        self.visibility_button = ttk.Button(
+            actions, text=f"隐藏译文  {OVERLAY_HOTKEY}", command=self.toggle_overlay_visibility
+        )
+        self.visibility_button.pack(side="left", padx=(10, 0))
 
         status_bar = ttk.Frame(outer)
         status_bar.pack(fill="x", pady=(16, 0))
@@ -389,7 +482,7 @@ class ScreenLingoApp:
             self.api_connection.set("地址或密钥已更改，请重新检测")
 
     def _refresh_overlay(self, *_args) -> None:
-        if self.last_result is None:
+        if self.last_result is None or not self.overlay_visible:
             return
         try:
             mode = self.mode.get()
@@ -408,6 +501,7 @@ class ScreenLingoApp:
         self.last_signature = None
         self.last_result_empty = False
         self.has_translation = False
+        self.last_ocr_source = ""
         with self.cache_lock:
             self.translation_cache.clear()
         with self.translator_lock:
@@ -422,6 +516,31 @@ class ScreenLingoApp:
             "移动模式：拖动译文框；字幕滚轮始终可用" if enabled else "已固定译文框位置；字幕滚轮始终可用",
             active=None,
         )
+
+    def toggle_overlay_visibility(self) -> None:
+        self.overlay_visible = not self.overlay_visible
+        if self.overlay_visible:
+            self.visibility_button.configure(text=f"隐藏译文  {OVERLAY_HOTKEY}")
+            if self.last_result is not None and self.has_translation:
+                self.overlay.show_result(
+                    self.last_result, self.config.overlay_mode, self.config.font_size
+                )
+            self._set_status("译文已显示；实时识别状态未改变", active=True if self.running else None)
+        else:
+            self.visibility_button.configure(text=f"显示译文  {OVERLAY_HOTKEY}")
+            self.overlay.hide()
+            self._set_status("译文已隐藏；实时识别仍在后台继续", active=True if self.running else None)
+
+    def toggle_capture_advanced(self) -> None:
+        self.capture_advanced_visible = not self.capture_advanced_visible
+        if self.capture_advanced_visible:
+            self.capture_advanced_frame.grid()
+            self.capture_advanced_button.configure(text="收起高级捕获设置")
+            self.root.minsize(700, 890)
+        else:
+            self.capture_advanced_frame.grid_remove()
+            self.capture_advanced_button.configure(text="显示高级捕获设置")
+            self.root.minsize(700, 820)
 
     def test_api_connection(self) -> None:
         if self.connection_busy:
@@ -462,6 +581,7 @@ class ScreenLingoApp:
         key = (
             c.api_base, self.current_api_key, c.model, c.network_mode,
             c.proxy_url, c.cost_saver, c.low_latency, c.overlay_mode,
+            c.glossary,
         )
         with self.translator_lock:
             if self.translator_client is None or self.translator_client_key != key:
@@ -476,6 +596,7 @@ class ScreenLingoApp:
                     low_latency=c.low_latency,
                     persistent=True,
                     subtitle_mode=c.overlay_mode == "底部字幕",
+                    glossary=c.glossary,
                 )
                 self.translator_client_key = key
             else:
@@ -483,9 +604,70 @@ class ScreenLingoApp:
             return self.translator_client
 
     def select_region(self) -> None:
+        self.use_window_capture.set(False)
+        self.config.use_window_capture = False
+        self.config.bound_window_title = ""
+        self.config.bound_process_name = ""
+        self.bound_window_handle = 0
         self.overlay.hide()
         self.root.iconify()
         self.root.after(250, lambda: RegionSelector(self.root, self._region_selected))
+
+    def bind_game_window(self) -> None:
+        """Minimize briefly, then bind whichever game becomes the foreground window."""
+        self.overlay.hide()
+        self.root.iconify()
+        self._set_status("请切到游戏；1 秒后自动绑定整个游戏客户区…", active=True)
+        self.root.after(1000, self._finish_game_window_binding)
+
+    def _finish_game_window_binding(self) -> None:
+        region = foreground_window_region()
+        self.root.deiconify()
+        self.root.lift()
+        if region is None:
+            self._set_status("未找到可绑定的前台游戏窗口，请重试", active=False)
+            return
+        if region.hwnd == self.root.winfo_id() or region.title.startswith("ScreenLingo"):
+            self._set_status("绑定失败：前台仍是 ScreenLingo，请点击后立即切回游戏", active=False)
+            return
+        self.bound_window_handle = region.hwnd
+        self.use_window_capture.set(True)
+        self.config.use_window_capture = True
+        self.config.bound_window_title = region.title
+        self.config.bound_process_name = region.process_name
+        self.config.region_x, self.config.region_y = region.x, region.y
+        self.config.region_width, self.config.region_height = region.width, region.height
+        self.config.coordinate_system = "physical-v1"
+        self.config.save()
+        self.clear_translation_state()
+        self._apply_region_to_overlay()
+        self._set_status(f"已绑定游戏窗口：{region.title}", active=True)
+
+    def _refresh_bound_window_region(self) -> bool:
+        if not self.config.use_window_capture:
+            return True
+        region = find_window_region(
+            self.config.bound_window_title,
+            self.bound_window_handle,
+            self.config.bound_process_name,
+        )
+        if region is None:
+            return False
+        self.bound_window_handle = region.hwnd
+        self.config.bound_window_title = region.title
+        self.config.bound_process_name = region.process_name
+        geometry = (region.x, region.y, region.width, region.height)
+        current = (
+            self.config.region_x, self.config.region_y,
+            self.config.region_width, self.config.region_height,
+        )
+        if geometry != current:
+            (
+                self.config.region_x, self.config.region_y,
+                self.config.region_width, self.config.region_height,
+            ) = geometry
+            self._apply_region_to_overlay()
+        return True
 
     def _region_selected(self, x: int, y: int, width: int, height: int) -> None:
         self.root.deiconify()
@@ -500,9 +682,21 @@ class ScreenLingoApp:
 
     def _apply_region_to_overlay(self) -> None:
         c = self.config
-        large_note = " · 选区过大，只框对白区会明显更快" if c.region_width * c.region_height > 1_200_000 else ""
+        large_note = (
+            " · 选区过大，只框对白区会明显更快"
+            if not c.use_window_capture and c.region_width * c.region_height > 1_200_000
+            else ""
+        )
+        bound_title = c.bound_window_title
+        if len(bound_title) > 27:
+            bound_title = bound_title[:26] + "…"
+        binding_note = (
+            f" · 已绑定：{bound_title}"
+            if c.use_window_capture and c.bound_window_title else ""
+        )
         self.region_text.set(
-            f"区域：{c.region_width} × {c.region_height}，位置 ({c.region_x}, {c.region_y}){large_note}"
+            f"区域：{c.region_width} × {c.region_height}，位置 ({c.region_x}, {c.region_y})"
+            f"{binding_note}{large_note}"
         )
         self.overlay.set_region(c.region_x, c.region_y, c.region_width, c.region_height)
 
@@ -521,6 +715,8 @@ class ScreenLingoApp:
         c.cost_saver = bool(self.cost_saver.get())
         c.low_latency = bool(self.low_latency.get())
         c.local_ocr = bool(self.local_ocr.get())
+        c.use_window_capture = bool(self.use_window_capture.get())
+        c.glossary = self.glossary.get().strip()[:4000]
         c.interval_seconds = effective_interval(float(self.interval.get()), c.cost_saver, c.low_latency)
         if abs(float(self.interval.get()) - c.interval_seconds) > 0.001:
             self.interval.set(c.interval_seconds)
@@ -698,6 +894,13 @@ class ScreenLingoApp:
         except (OSError, ValueError, tk.TclError) as exc:
             self._set_status(f"设置错误：{exc}", active=False)
             return
+        if not self._refresh_bound_window_region():
+            self.last_request_at = time.monotonic()
+            self._set_status(
+                f"等待已绑定的游戏窗口恢复：{self.config.bound_window_title}",
+                active=None,
+            )
+            return
         self.busy = True
         self.request_generation += 1
         request_id = self.request_generation
@@ -722,21 +925,40 @@ class ScreenLingoApp:
     def _translate_worker(self, force: bool, request_id: int, stale_retry: bool) -> None:
         try:
             c = self.config
-            frame = capture_region(
-                c.region_x,
-                c.region_y,
-                c.region_width,
-                c.region_height,
-                effective_image_dimension(c.max_image_dimension, c.cost_saver, c.low_latency),
+            request_started = time.perf_counter()
+            dimension = effective_image_dimension(
+                c.max_image_dimension, c.cost_saver, c.low_latency
             )
-            difference = frame_difference(self.last_signature, frame.signature)
+            if c.use_window_capture and c.low_latency:
+                # Full game windows contain far more background than a dialogue
+                # strip. Start smaller for responsive OCR, then retry at 960 only
+                # when the fast pass finds no usable text.
+                dimension = min(dimension, 720)
+
+            def capture_current_region(requested_dimension=dimension):
+                return capture_region(
+                    c.region_x, c.region_y, c.region_width, c.region_height,
+                    requested_dimension,
+                )
+
+            previous_signature = self.last_signature
+            frame = capture_current_region()
+            difference = frame_difference(previous_signature, frame.signature)
+            if (
+                not force and c.local_ocr and not c.mock_mode
+                and difference >= c.change_threshold
+            ):
+                frame, _settle_ms = wait_for_stable_frame(
+                    capture_current_region, frame, c.change_threshold
+                )
+                difference = frame_difference(previous_signature, frame.signature)
             self.last_signature = frame.signature
             if not force and difference < c.change_threshold:
                 self.worker_results.put(("skipped", (request_id, difference)))
                 return
             cache_key = (
                 c.model, c.source_language, c.target_language,
-                c.cost_saver, c.low_latency, c.local_ocr, frame.signature,
+                c.cost_saver, c.low_latency, c.local_ocr, c.glossary, frame.signature,
             )
             use_cache = c.cost_saver or c.low_latency
             if use_cache:
@@ -750,7 +972,6 @@ class ScreenLingoApp:
                 if c.mock_mode
                 else self._get_translator(timeout=effective_request_timeout(c.low_latency))
             )
-            api_started = time.perf_counter()
             if c.local_ocr and not c.mock_mode:
                 self.worker_results.put(("ocr", request_id))
                 with self.ocr_lock:
@@ -759,6 +980,15 @@ class ScreenLingoApp:
                     ocr_lines, ocr_ms = self.ocr_engine.recognize(
                         frame.png, limit=4 if c.low_latency else 8
                     )
+                    if not ocr_lines and c.use_window_capture and dimension < 960:
+                        fallback_frame = capture_current_region(
+                            min(c.max_image_dimension, 960)
+                        )
+                        ocr_lines, fallback_ocr_ms = self.ocr_engine.recognize(
+                            fallback_frame.png, limit=4 if c.low_latency else 8
+                        )
+                        ocr_ms += fallback_ocr_ms
+                        frame = fallback_frame
                 if c.overlay_mode == "底部字幕":
                     # A visual-novel sentence is often split into several OCR boxes.
                     # Bottom subtitles do not need box-level placement, so translate
@@ -783,11 +1013,38 @@ class ScreenLingoApp:
                         for line in ocr_lines
                     )
                 if source_segments:
+                    source_text = "\n".join(segment.source for segment in source_segments)
+                    text_cache_key = (
+                        "ocr-text", c.model, c.source_language, c.target_language,
+                        c.cost_saver, c.low_latency, c.glossary,
+                        normalize_ocr_text(source_text),
+                    )
+                    if use_cache:
+                        with self.cache_lock:
+                            cached_result = lru_get(self.translation_cache, text_cache_key)
+                        if cached_result is not None:
+                            elapsed_ms = round((time.perf_counter() - request_started) * 1000)
+                            self.worker_results.put(
+                                ("success", (request_id, cached_result, difference, True, elapsed_ms))
+                            )
+                            return
+                    if (
+                        self.has_translation and self.last_result is not None
+                        and ocr_text_is_jitter(self.last_ocr_source, source_text)
+                    ):
+                        elapsed_ms = round((time.perf_counter() - request_started) * 1000)
+                        self.worker_results.put(
+                            ("success", (request_id, self.last_result, difference, True, elapsed_ms))
+                        )
+                        return
                     self.worker_results.put(("translating", request_id))
                     result = translator.translate_text(
                         source_segments, c.source_language, c.target_language
                     )
                     result = replace(result, ocr_ms=ocr_ms)
+                    if use_cache:
+                        with self.cache_lock:
+                            lru_put(self.translation_cache, text_cache_key, result)
                 else:
                     result = TranslationResult(
                         (), c.source_language, "local_ocr",
@@ -796,17 +1053,11 @@ class ScreenLingoApp:
             else:
                 self.worker_results.put(("translating", request_id))
                 result = translator.translate(frame.png, c.source_language, c.target_language)
-            elapsed_ms = round((time.perf_counter() - api_started) * 1000)
+            elapsed_ms = round((time.perf_counter() - request_started) * 1000)
             if use_cache and result.segments:
                 with self.cache_lock:
                     lru_put(self.translation_cache, cache_key, result)
-            current_frame = capture_region(
-                c.region_x,
-                c.region_y,
-                c.region_width,
-                c.region_height,
-                effective_image_dimension(c.max_image_dimension, c.cost_saver, c.low_latency),
-            )
+            current_frame = capture_current_region()
             stale_difference = frame_difference(frame.signature, current_frame.signature)
             self.last_signature = current_frame.signature
             if request_result_is_stale(frame.signature, current_frame.signature, c.change_threshold):
@@ -822,7 +1073,7 @@ class ScreenLingoApp:
         if not self._overlay_suppressed_for_capture:
             return
         self._overlay_suppressed_for_capture = False
-        if self.last_result is not None and self.has_translation:
+        if self.overlay_visible and self.last_result is not None and self.has_translation:
             self.overlay.show_result(
                 self.last_result, self.config.overlay_mode, self.config.font_size
             )
@@ -836,7 +1087,12 @@ class ScreenLingoApp:
         self.last_result = result
         self.last_result_empty = not bool(result.segments)
         self.has_translation = bool(result.segments)
-        self.overlay.show_result(result, self.config.overlay_mode, self.config.font_size)
+        if getattr(result, "backend", "") == "本地 OCR + 文本翻译" and result.segments:
+            self.last_ocr_source = "\n".join(segment.source for segment in result.segments)
+        if self.overlay_visible:
+            self.overlay.show_result(result, self.config.overlay_mode, self.config.font_size)
+        else:
+            self.overlay.hide()
         if not result.segments:
             self._set_status(f"当前区域未识别到可翻译文字 · 等待画面变化或按 {CAPTURE_HOTKEY} 重试", active=None)
             return

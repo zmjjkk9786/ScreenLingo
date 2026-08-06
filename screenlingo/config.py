@@ -12,7 +12,7 @@ from ctypes import wintypes
 
 APP_DIR = Path(os.environ.get("APPDATA", Path.home())) / "ScreenLingo"
 CONFIG_PATH = APP_DIR / "config.json"
-CURRENT_SCHEMA_VERSION = 10
+CURRENT_SCHEMA_VERSION = 11
 NETWORK_MODES = ("自动（代理失败后直连）", "直连（忽略系统代理）", "手动代理")
 OVERLAY_MODES = ("原位覆盖", "底部字幕")
 
@@ -119,6 +119,10 @@ class AppConfig:
     cost_saver: bool = True
     low_latency: bool = True
     local_ocr: bool = True
+    use_window_capture: bool = False
+    bound_window_title: str = ""
+    bound_process_name: str = ""
+    glossary: str = ""
     save_api_key: bool = False
     api_key_encrypted: str = ""
     mock_mode: bool = False
@@ -205,6 +209,21 @@ class AppConfig:
             cost_saver=_boolean(data.get("cost_saver"), defaults.cost_saver),
             low_latency=_boolean(data.get("low_latency"), defaults.low_latency),
             local_ocr=_boolean(data.get("local_ocr"), defaults.local_ocr),
+            use_window_capture=_boolean(
+                data.get("use_window_capture"), defaults.use_window_capture
+            ),
+            bound_window_title=(
+                data.get("bound_window_title", "").strip()
+                if isinstance(data.get("bound_window_title", ""), str) else ""
+            ),
+            bound_process_name=(
+                data.get("bound_process_name", "").strip().casefold()
+                if isinstance(data.get("bound_process_name", ""), str) else ""
+            ),
+            glossary=(
+                data.get("glossary", "").strip()[:4000]
+                if isinstance(data.get("glossary", ""), str) else ""
+            ),
             save_api_key=_boolean(data.get("save_api_key"), defaults.save_api_key),
             api_key_encrypted=(
                 data.get("api_key_encrypted", "")
