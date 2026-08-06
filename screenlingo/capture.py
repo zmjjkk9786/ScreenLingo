@@ -79,6 +79,151 @@ class CapturedFrame:
     signature: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class WindowRegion:
+    hwnd: int
+    title: str
+    process_name: str
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+def _window_api():
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+    user32.GetClientRect.restype = wintypes.BOOL
+    user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+    user32.ClientToScreen.restype = wintypes.BOOL
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    return user32
+
+
+def window_title(hwnd: int) -> str:
+    if not hwnd:
+        return ""
+    user32 = _window_api()
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buffer = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buffer, len(buffer))
+    return buffer.value.strip()
+
+
+def window_process_name(hwnd: int) -> str:
+    if not hwnd:
+        return ""
+    user32 = _window_api()
+    process_id = wintypes.DWORD()
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(process_id))
+    if not process_id.value:
+        return ""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+    ]
+    kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    process = kernel32.OpenProcess(0x1000, False, process_id.value)
+    if not process:
+        return ""
+    try:
+        size = wintypes.DWORD(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if not kernel32.QueryFullProcessImageNameW(process, 0, buffer, ctypes.byref(size)):
+            return ""
+        return buffer.value.replace("/", "\\").rsplit("\\", 1)[-1].casefold()
+    finally:
+        kernel32.CloseHandle(process)
+
+
+def window_client_region(hwnd: int) -> WindowRegion | None:
+    """Return a visible, restored window's client area in physical screen pixels."""
+    if not hwnd:
+        return None
+    user32 = _window_api()
+    if not user32.IsWindow(hwnd) or not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        return None
+    rect = wintypes.RECT()
+    origin = wintypes.POINT(0, 0)
+    if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        return None
+    if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+        return None
+    width, height = rect.right - rect.left, rect.bottom - rect.top
+    title = window_title(hwnd)
+    if width < 2 or height < 2 or not title:
+        return None
+    return WindowRegion(
+        int(hwnd), title, window_process_name(hwnd),
+        origin.x, origin.y, width, height,
+    )
+
+
+def foreground_window_region() -> WindowRegion | None:
+    return window_client_region(int(_window_api().GetForegroundWindow() or 0))
+
+
+def find_window_region(
+    title: str, preferred_hwnd: int = 0, process_name: str = ""
+) -> WindowRegion | None:
+    """Resolve a previously bound game window after moves, resize, or app restart."""
+    wanted = title.strip()
+    wanted_process = process_name.strip().casefold()
+    if not wanted and not wanted_process:
+        return None
+    preferred = window_client_region(preferred_hwnd)
+    if preferred is not None and (
+        preferred.title == wanted
+        or (wanted_process and preferred.process_name == wanted_process)
+    ):
+        return preferred
+
+    user32 = _window_api()
+    exact_matches: list[WindowRegion] = []
+    process_matches: list[WindowRegion] = []
+    callback_type = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def visit(hwnd, _lparam):
+        candidate_title = window_title(hwnd)
+        if wanted and candidate_title == wanted:
+            region = window_client_region(int(hwnd))
+            if region is not None:
+                exact_matches.append(region)
+                return False
+        elif wanted_process:
+            region = window_client_region(int(hwnd))
+            if region is not None:
+                if region.process_name == wanted_process:
+                    process_matches.append(region)
+        return True
+
+    callback = callback_type(visit)
+    user32.EnumWindows.argtypes = [callback_type, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.EnumWindows(callback, 0)
+    if exact_matches:
+        return exact_matches[0]
+    return process_matches[0] if process_matches else None
+
+
 def _chunk(name: bytes, data: bytes) -> bytes:
     return struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data) & 0xFFFFFFFF)
 

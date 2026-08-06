@@ -17,7 +17,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from screenlingo import __version__
-from screenlingo.capture import capture_region
+from screenlingo.capture import capture_region, find_window_region
 from screenlingo.config import AppConfig, api_key_from_environment
 from screenlingo.local_ocr import LocalOCREngine
 from screenlingo.translator import Segment, VisionTranslator
@@ -36,6 +36,7 @@ def _translator(config: AppConfig, api_key: str) -> VisionTranslator:
         low_latency=config.low_latency,
         persistent=True,
         subtitle_mode=True,
+        glossary=config.glossary,
     )
 
 
@@ -51,8 +52,30 @@ def main() -> int:
         action="store_true",
         help="read and print the complete /models result before any requested translation",
     )
+    parser.add_argument(
+        "--window-title",
+        help="capture the full client area of this open window instead of fixed coordinates",
+    )
+    parser.add_argument(
+        "--model",
+        help="temporarily benchmark a model without changing the saved selection",
+    )
+    parser.add_argument(
+        "--max-dimension",
+        type=int,
+        help="temporarily override the capture long-side pixel limit",
+    )
+    parser.add_argument(
+        "--ocr-only",
+        action="store_true",
+        help="stop after local OCR without sending recognized text to the API",
+    )
     args = parser.parse_args()
     config = AppConfig.load()
+    if args.model:
+        config.model = args.model.strip()
+    if args.max_dimension:
+        config.max_image_dimension = max(320, min(4096, args.max_dimension))
     api_key = api_key_from_environment() or config.load_saved_api_key()
     if not api_key:
         print("SKIP: no API key is available in the environment or encrypted config")
@@ -87,24 +110,63 @@ def main() -> int:
     engine.warm_up()
     warmup_ms = round((time.perf_counter() - warmup_started) * 1000)
     started = time.perf_counter()
+    capture_title = args.window_title or (
+        config.bound_window_title if config.use_window_capture else ""
+    )
+    capture_process = (
+        config.bound_process_name
+        if not args.window_title and config.use_window_capture else ""
+    )
+    window_region = (
+        find_window_region(capture_title, process_name=capture_process)
+        if capture_title or capture_process else None
+    )
+    if capture_title and window_region is None:
+        print(f"SKIP: bound window is unavailable: {capture_title}")
+        return 4
+    capture_x, capture_y, capture_width, capture_height = (
+        (window_region.x, window_region.y, window_region.width, window_region.height)
+        if window_region is not None
+        else (
+            config.region_x, config.region_y,
+            config.region_width, config.region_height,
+        )
+    )
+    capture_dimension = effective_image_dimension(
+        config.max_image_dimension, config.cost_saver, config.low_latency
+    )
+    if window_region is not None and config.low_latency:
+        capture_dimension = min(capture_dimension, 720)
     frame = capture_region(
-        config.region_x,
-        config.region_y,
-        config.region_width,
-        config.region_height,
-        effective_image_dimension(
-            config.max_image_dimension, config.cost_saver, config.low_latency
-        ),
+        capture_x,
+        capture_y,
+        capture_width,
+        capture_height,
+        capture_dimension,
     )
     lines, ocr_ms = engine.recognize(frame.png, limit=4 if config.low_latency else 8)
+    if not lines and window_region is not None and capture_dimension < 960:
+        frame = capture_region(
+            capture_x, capture_y, capture_width, capture_height,
+            min(config.max_image_dimension, 960),
+        )
+        lines, fallback_ocr_ms = engine.recognize(
+            frame.png, limit=4 if config.low_latency else 8
+        )
+        ocr_ms += fallback_ocr_ms
     utterance = " ".join(line.text.strip() for line in lines if line.text.strip())
     print(
         f"OCR backend={engine.backend} | warmup={warmup_ms} ms | "
-        f"capture={frame.width}x{frame.height} | hot OCR={ocr_ms} ms"
+        f"capture={frame.width}x{frame.height} | hot OCR={ocr_ms} ms | "
+        f"source={'window' if window_region is not None else 'fixed-region'}"
     )
     if not utterance:
         print("SKIP: no active text was recognized in the configured region")
         return 3
+    if args.ocr_only:
+        print(f"SOURCE: {utterance}")
+        print("PASS: OCR only; no text was sent to the API")
+        return 0
 
     result = translator.translate_text(
         (Segment(utterance, "", 0, 0, 1000, 100),),

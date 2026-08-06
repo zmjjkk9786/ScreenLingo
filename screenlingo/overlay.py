@@ -396,13 +396,15 @@ class GlobalHotkeys:
     WH_MOUSE_LL = 14
 
     def __init__(
-        self, root: tk.Tk, on_toggle, on_capture, on_move, on_scroll=None,
+        self, root: tk.Tk, on_toggle, on_capture, on_move, on_visibility,
+        on_scroll=None,
         on_registration=None,
     ):
         self.root = root
         self.on_toggle = on_toggle
         self.on_capture = on_capture
         self.on_move = on_move
+        self.on_visibility = on_visibility
         self.on_scroll = on_scroll
         self.on_registration = on_registration
         self.thread_id = 0
@@ -450,7 +452,12 @@ class GlobalHotkeys:
         user32.CallNextHookEx.restype = ctypes.c_ssize_t
         user32.UnhookWindowsHookEx.argtypes = (wintypes.HHOOK,)
         user32.UnhookWindowsHookEx.restype = wintypes.BOOL
-        callbacks = {0x77: self.on_toggle, 0x78: self.on_capture, 0x79: self.on_move}
+        callbacks = {
+            0x77: self.on_toggle,
+            0x78: self.on_capture,
+            0x79: self.on_move,
+            0x7A: self.on_visibility,
+        }
 
         def keyboard_proc(code, message, data_pointer):
             if code >= 0:
@@ -476,7 +483,7 @@ class GlobalHotkeys:
             self.WH_KEYBOARD_LL, self._keyboard_proc, module, 0
         )
         if not self._keyboard_hook:
-            failures.append(("F8/F9/F10", ctypes.get_last_error()))
+            failures.append(("F8/F9/F10/F11", ctypes.get_last_error()))
         if self.on_scroll is not None:
             class MouseHookData(ctypes.Structure):
                 _fields_ = (
