@@ -19,7 +19,11 @@ from .capture import (
     frame_difference,
 )
 from .config import AppConfig, api_key_from_environment, protect_api_key
-from .local_ocr import LocalOCREngine
+from .local_ocr import (
+    LocalOCREngine,
+    normalized_focus_box,
+    pixel_focus_box,
+)
 from .overlay import GlobalHotkeys, TranslationOverlay
 from .translator import MockTranslator, Segment, TranslationResult, VisionTranslator
 
@@ -130,6 +134,11 @@ def lru_put(cache: OrderedDict, key, value, limit: int = CACHE_LIMIT) -> None:
         cache.popitem(last=False)
 
 
+def frame_cache_allowed(local_ocr: bool, mock_mode: bool) -> bool:
+    """OCR text is the reliable cache key; sparse frame signatures are not."""
+    return not local_ocr or mock_mode
+
+
 def normalize_ocr_text(text: str) -> str:
     return re.sub(r"[\s.…⋯·]+", "", text).casefold()
 
@@ -143,6 +152,20 @@ def ocr_text_is_jitter(previous: str, current: str) -> bool:
     if min(len(before), len(after)) < 8 or abs(len(before) - len(after)) > 1:
         return False
     return SequenceMatcher(None, before, after, autojunk=False).ratio() >= 0.96
+
+
+def focused_ocr_needs_full_scan(
+    lines, previous_text: str, frame_change: float, change_threshold: float
+) -> bool:
+    """Retry the full frame when a focused pass may only see stale dialogue."""
+    if not lines:
+        return True
+    current_text = "\n".join(line.text.strip() for line in lines if line.text.strip())
+    return bool(
+        previous_text
+        and frame_change >= change_threshold
+        and ocr_text_is_jitter(previous_text, current_text)
+    )
 
 
 def wait_for_stable_frame(capture, first_frame, threshold: float, sleep=time.sleep):
@@ -226,6 +249,8 @@ class ScreenLingoApp:
         self.has_translation = False
         self.last_result = None
         self.last_ocr_source = ""
+        self.last_success_status = ""
+        self.ocr_focus_box = None
         self.overlay_visible = True
         self.capture_advanced_visible = False
         self.bound_window_handle = 0
@@ -502,6 +527,8 @@ class ScreenLingoApp:
         self.last_result_empty = False
         self.has_translation = False
         self.last_ocr_source = ""
+        self.last_success_status = ""
+        self.ocr_focus_box = None
         with self.cache_lock:
             self.translation_cache.clear()
         with self.translator_lock:
@@ -961,7 +988,7 @@ class ScreenLingoApp:
                 c.cost_saver, c.low_latency, c.local_ocr, c.glossary, frame.signature,
             )
             use_cache = c.cost_saver or c.low_latency
-            if use_cache:
+            if use_cache and frame_cache_allowed(c.local_ocr, c.mock_mode):
                 with self.cache_lock:
                     cached_result = lru_get(self.translation_cache, cache_key)
                 if cached_result is not None:
@@ -977,9 +1004,25 @@ class ScreenLingoApp:
                 with self.ocr_lock:
                     if self.ocr_engine is None:
                         self.ocr_engine = LocalOCREngine()
-                    ocr_lines, ocr_ms = self.ocr_engine.recognize(
-                        frame.png, limit=4 if c.low_latency else 8
+                    focus_box = (
+                        pixel_focus_box(self.ocr_focus_box, frame.width, frame.height)
+                        if c.use_window_capture and c.low_latency else None
                     )
+                    ocr_lines, ocr_ms = self.ocr_engine.recognize(
+                        frame.png, limit=4 if c.low_latency else 8,
+                        focus_box=focus_box,
+                    )
+                    ocr_mode = "自适应文本带" if focus_box is not None else "全窗口"
+                    if focus_box is not None and focused_ocr_needs_full_scan(
+                        ocr_lines, self.last_ocr_source, difference, c.change_threshold
+                    ):
+                        full_lines, full_ocr_ms = self.ocr_engine.recognize(
+                            frame.png, limit=4 if c.low_latency else 8
+                        )
+                        ocr_ms += full_ocr_ms
+                        ocr_mode = "文本带→全窗口回退"
+                        if full_lines:
+                            ocr_lines = full_lines
                     if not ocr_lines and c.use_window_capture and dimension < 960:
                         fallback_frame = capture_current_region(
                             min(c.max_image_dimension, 960)
@@ -989,6 +1032,13 @@ class ScreenLingoApp:
                         )
                         ocr_ms += fallback_ocr_ms
                         frame = fallback_frame
+                        ocr_mode = "高清全窗口回退"
+                    if ocr_lines:
+                        self.ocr_focus_box = normalized_focus_box(
+                            ocr_lines, frame.width, frame.height
+                        )
+                    elif focus_box is None or "回退" in ocr_mode:
+                        self.ocr_focus_box = None
                 if c.overlay_mode == "底部字幕":
                     # A visual-novel sentence is often split into several OCR boxes.
                     # Bottom subtitles do not need box-level placement, so translate
@@ -1041,7 +1091,7 @@ class ScreenLingoApp:
                     result = translator.translate_text(
                         source_segments, c.source_language, c.target_language
                     )
-                    result = replace(result, ocr_ms=ocr_ms)
+                    result = replace(result, ocr_ms=ocr_ms, ocr_mode=ocr_mode)
                     if use_cache:
                         with self.cache_lock:
                             lru_put(self.translation_cache, text_cache_key, result)
@@ -1049,12 +1099,16 @@ class ScreenLingoApp:
                     result = TranslationResult(
                         (), c.source_language, "local_ocr",
                         backend="本地 OCR + 文本翻译", ocr_ms=ocr_ms,
+                        ocr_mode=ocr_mode,
                     )
             else:
                 self.worker_results.put(("translating", request_id))
                 result = translator.translate(frame.png, c.source_language, c.target_language)
             elapsed_ms = round((time.perf_counter() - request_started) * 1000)
-            if use_cache and result.segments:
+            if (
+                use_cache and result.segments
+                and frame_cache_allowed(c.local_ocr, c.mock_mode)
+            ):
                 with self.cache_lock:
                     lru_put(self.translation_cache, cache_key, result)
             current_frame = capture_current_region()
@@ -1106,6 +1160,8 @@ class ScreenLingoApp:
                 f"（OCR {getattr(result, 'ocr_ms', 0)} ms + "
                 f"文本翻译 {getattr(result, 'translation_ms', 0)} ms）"
             )
+            if getattr(result, "ocr_mode", ""):
+                latency_note += f" · {result.ocr_mode}"
         stale_note = (
             f" · 已跳过 {self.stale_results_discarded} 条过期结果"
             if self.stale_results_discarded else ""
@@ -1114,17 +1170,22 @@ class ScreenLingoApp:
         quality_note = ""
         if getattr(result, "quality_repaired", False):
             quality_note = " · 翻译 Skill 已自动纠偏"
-        self._set_status(
-            f"已覆盖 {len(result.segments)} 段译文{language}{latency_note}{quality_note} · 画面变化 {difference:.1f}{cost_note}{stale_note}",
-            active=True,
+        self.last_success_status = (
+            f"已覆盖 {len(result.segments)} 段译文{language}{latency_note}{quality_note} · "
+            f"画面变化 {difference:.1f}{cost_note}{stale_note}"
         )
+        self._set_status(self.last_success_status, active=True)
 
     def _finish_skipped(self, difference: float) -> None:
         self.busy = False
         self.refresh_after_busy = False
         self._restore_overlay_after_capture()
         if self.has_translation:
-            self._set_status(f"画面未变化，已保留当前译文 · 变化 {difference:.1f}", active=True)
+            # Keep the last useful latency/cache/quality result visible. Updating
+            # this label every 0.5 s with "unchanged" hides the only actionable
+            # performance information from a realtime user.
+            if not self.last_success_status:
+                self._set_status("当前译文保持显示，等待新台词", active=True)
         else:
             self._set_status(f"画面未变化 · 按 {CAPTURE_HOTKEY} 可强制重新识别 · 变化 {difference:.1f}")
 

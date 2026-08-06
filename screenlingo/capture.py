@@ -241,14 +241,24 @@ def bgra_to_png(raw: bytes, width: int, height: int) -> bytes:
 
 
 def visual_signature(raw: bytes, width: int, height: int, cols: int = 64, rows: int = 36) -> tuple[int, ...]:
+    """Return a compact tile signature that still sees thin dialogue glyphs.
+
+    A single center pixel per tile can miss a whole new subtitle even at 64x36.
+    Sampling a 3x3 grid inside each tile stays inexpensive but makes narrow text
+    strokes contribute without reacting to one isolated animated pixel.
+    """
     values: list[int] = []
     for gy in range(rows):
-        y = min(height - 1, int((gy + 0.5) * height / rows))
         for gx in range(cols):
-            x = min(width - 1, int((gx + 0.5) * width / cols))
-            offset = (y * width + x) * 4
-            b, g, r = raw[offset : offset + 3]
-            values.append((int(r) * 3 + int(g) * 6 + int(b)) // 10)
+            luminance = 0
+            for sy in (0.2, 0.5, 0.8):
+                y = min(height - 1, int((gy + sy) * height / rows))
+                for sx in (0.2, 0.5, 0.8):
+                    x = min(width - 1, int((gx + sx) * width / cols))
+                    offset = (y * width + x) * 4
+                    b, g, r = raw[offset : offset + 3]
+                    luminance += (int(r) * 3 + int(g) * 6 + int(b)) // 10
+            values.append(luminance // 9)
     return tuple(values)
 
 
