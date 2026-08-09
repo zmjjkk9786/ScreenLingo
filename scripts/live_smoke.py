@@ -18,7 +18,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from screenlingo import __version__
-from screenlingo.capture import capture_region, find_window_region
+from screenlingo.capture import CapturedFrame, capture_region, find_window_region
 from screenlingo.config import AppConfig, api_key_from_environment
 from screenlingo.local_ocr import LocalOCREngine, normalized_focus_box, pixel_focus_box
 from screenlingo.translator import Segment, VisionTranslator
@@ -58,6 +58,11 @@ def main() -> int:
         help="capture the full client area of this open window instead of fixed coordinates",
     )
     parser.add_argument(
+        "--image",
+        type=Path,
+        help="use a saved PNG/JPEG frame without reading or changing the desktop",
+    )
+    parser.add_argument(
         "--model",
         help="temporarily benchmark a model without changing the saved selection",
     )
@@ -77,6 +82,8 @@ def main() -> int:
         help="run a second OCR pass on the learned adaptive text band",
     )
     args = parser.parse_args()
+    if args.image and args.window_title:
+        parser.error("--image and --window-title cannot be used together")
     config = AppConfig.load()
     if args.model:
         config.model = args.model.strip()
@@ -117,40 +124,61 @@ def main() -> int:
     engine.warm_up()
     warmup_ms = round((time.perf_counter() - warmup_started) * 1000)
     started = time.perf_counter()
-    capture_title = args.window_title or (
-        config.bound_window_title if config.use_window_capture else ""
-    )
-    capture_process = (
-        config.bound_process_name
-        if not args.window_title and config.use_window_capture else ""
-    )
-    window_region = (
-        find_window_region(capture_title, process_name=capture_process)
-        if capture_title or capture_process else None
-    )
-    if capture_title and window_region is None:
-        print(f"SKIP: bound window is unavailable: {capture_title}")
-        return 4
-    capture_x, capture_y, capture_width, capture_height = (
-        (window_region.x, window_region.y, window_region.width, window_region.height)
-        if window_region is not None
-        else (
-            config.region_x, config.region_y,
-            config.region_width, config.region_height,
+    window_region = None
+    if args.image:
+        if not args.image.is_file():
+            parser.error(f"image does not exist: {args.image}")
+        png = args.image.read_bytes()
+        decoded = engine.cv2.imdecode(
+            engine.np.frombuffer(png, dtype=engine.np.uint8),
+            engine.cv2.IMREAD_COLOR,
         )
-    )
-    capture_dimension = effective_image_dimension(
-        config.max_image_dimension, config.cost_saver, config.low_latency
-    )
-    if window_region is not None and config.low_latency:
-        capture_dimension = min(capture_dimension, 720)
-    frame = capture_region(
-        capture_x,
-        capture_y,
-        capture_width,
-        capture_height,
-        capture_dimension,
-    )
+        if decoded is None:
+            parser.error(f"OpenCV could not decode: {args.image}")
+        ok, encoded = engine.cv2.imencode(".png", decoded)
+        if not ok:
+            parser.error(f"OpenCV could not normalize image as PNG: {args.image}")
+        frame = CapturedFrame(
+            encoded.tobytes(), decoded.shape[1], decoded.shape[0], ()
+        )
+        capture_source = f"saved-image:{args.image.name}"
+        capture_dimension = max(frame.width, frame.height)
+    else:
+        capture_title = args.window_title or (
+            config.bound_window_title if config.use_window_capture else ""
+        )
+        capture_process = (
+            config.bound_process_name
+            if not args.window_title and config.use_window_capture else ""
+        )
+        window_region = (
+            find_window_region(capture_title, process_name=capture_process)
+            if capture_title or capture_process else None
+        )
+        if capture_title and window_region is None:
+            print(f"SKIP: bound window is unavailable: {capture_title}")
+            return 4
+        capture_x, capture_y, capture_width, capture_height = (
+            (window_region.x, window_region.y, window_region.width, window_region.height)
+            if window_region is not None
+            else (
+                config.region_x, config.region_y,
+                config.region_width, config.region_height,
+            )
+        )
+        capture_dimension = effective_image_dimension(
+            config.max_image_dimension, config.cost_saver, config.low_latency
+        )
+        if window_region is not None and config.low_latency:
+            capture_dimension = min(capture_dimension, 720)
+        frame = capture_region(
+            capture_x,
+            capture_y,
+            capture_width,
+            capture_height,
+            capture_dimension,
+        )
+        capture_source = "window" if window_region is not None else "fixed-region"
     lines, ocr_ms = engine.recognize(frame.png, limit=4 if config.low_latency else 8)
     if not lines and window_region is not None and capture_dimension < 960:
         frame = capture_region(
@@ -165,7 +193,7 @@ def main() -> int:
     print(
         f"OCR backend={engine.backend} | warmup={warmup_ms} ms | "
         f"capture={frame.width}x{frame.height} | hot OCR={ocr_ms} ms | "
-        f"source={'window' if window_region is not None else 'fixed-region'}"
+        f"source={capture_source}"
     )
     if not utterance:
         print("SKIP: no active text was recognized in the configured region")

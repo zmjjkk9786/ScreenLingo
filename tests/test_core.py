@@ -1,4 +1,5 @@
 import json
+import os
 import struct
 import tempfile
 import unittest
@@ -24,6 +25,7 @@ from screenlingo.local_ocr import (
     _ocr_entries,
     normalized_focus_box,
     pixel_focus_box,
+    recommended_ocr_threads,
     select_active_lines,
 )
 from screenlingo.overlay import TranslationOverlay
@@ -333,6 +335,28 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(pixels[2], 1440)
         self.assertLess(pixels[1], 600)
         self.assertEqual(pixels[3], 810)
+
+    def test_local_ocr_thread_budget_preserves_desktop_headroom(self):
+        self.assertEqual(recommended_ocr_threads(20), 4)
+        self.assertEqual(recommended_ocr_threads(4), 4)
+        self.assertEqual(recommended_ocr_threads(2), 2)
+        self.assertEqual(recommended_ocr_threads(1), 1)
+        self.assertEqual(
+            recommended_ocr_threads(None), min(4, os.cpu_count() or 1)
+        )
+
+    def test_local_ocr_applies_bounded_onnx_thread_settings(self):
+        with patch("rapidocr.RapidOCR") as rapid_ocr:
+            engine = LocalOCREngine()
+        self.assertEqual(engine.backend, "rapidocr-3")
+        params = rapid_ocr.call_args.kwargs["params"]
+        self.assertEqual(
+            params["EngineConfig.onnxruntime.intra_op_num_threads"],
+            min(4, os.cpu_count() or 1),
+        )
+        self.assertEqual(
+            params["EngineConfig.onnxruntime.inter_op_num_threads"], 1
+        )
 
     def test_focused_ocr_retries_full_frame_on_miss_or_stale_text(self):
         line = OCRLine("That was ten years ago.", 0, 20, 200, 30, 0.98, 30.0)

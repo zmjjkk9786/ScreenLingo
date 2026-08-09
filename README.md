@@ -186,6 +186,18 @@ python main.py
 .\.venv\Scripts\python.exe scripts\live_smoke.py --model "模型名" --text "测试句子"
 ```
 
+不方便让测试程序接触当前桌面时，可对预先保存的游戏截图执行完整本地 OCR 路径；该模式不会捕获屏幕、切换窗口或调用 API：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\live_smoke.py --image ".\test-frame.png" --ocr-only --benchmark-focus
+```
+
+调整 RapidOCR / ONNX Runtime 性能参数前，应先在同一张代表性游戏画面上复现基线：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\benchmark_ocr.py ".\test-frame.png" --runs 5 --warmups 2
+```
+
 ## 当前边界
 
 模型调用延迟仍取决于网络和所选 API，首次模型/连接冷启动可能明显慢于稳定热态。当前采用屏幕区域捕获，不是逐帧视频字幕；全屏独占、反作弊或受保护内容仍可能无法捕获。

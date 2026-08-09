@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 
@@ -7,6 +8,14 @@ from dataclasses import dataclass
 NORMALIZED_COORDINATE_MAX = 1000
 FOCUS_LONG_SIDE = 560
 FocusBox = tuple[int, int, int, int]
+
+
+def recommended_ocr_threads(cpu_count: int | None = None) -> int:
+    """Avoid ONNX Runtime oversubscription on interactive desktop workloads."""
+    available = cpu_count if cpu_count is not None else os.cpu_count()
+    if not isinstance(available, int) or available < 1:
+        available = 1
+    return min(4, available)
 
 
 @dataclass(frozen=True)
@@ -120,6 +129,15 @@ class LocalOCREngine:
                 "Global.log_level": "warning",
                 "Det.limit_type": "max",
                 "Det.limit_side_len": 960,
+                # RapidOCR's automatic setting uses every logical processor.
+                # That is counterproductive for short, repeated game captures:
+                # on the 20-thread release test machine, four workers cut the
+                # same-frame median from 2.0-2.8 s to 0.37-0.57 s while also
+                # leaving headroom for the game and translation request.
+                "EngineConfig.onnxruntime.intra_op_num_threads": (
+                    recommended_ocr_threads()
+                ),
+                "EngineConfig.onnxruntime.inter_op_num_threads": 1,
             })
             self.backend = "rapidocr-3"
         except ImportError:
