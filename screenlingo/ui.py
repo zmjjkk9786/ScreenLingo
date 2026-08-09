@@ -40,8 +40,10 @@ MOVE_HOTKEY = "F10"
 OVERLAY_HOTKEY = "F11"
 MAX_AUTOMATIC_FAILURES = 2
 STABILITY_POLL_SECONDS = 0.08
-STABILITY_MAX_POLLS = 3
+STABILITY_MAX_POLLS = 6
+STABILITY_REQUIRED_POLLS = 2
 STARTUP_CONNECTION_TIMEOUT = 5.0
+AUTO_MINIMIZE_SETTLE_MS = 500
 
 
 def acquire_instance_mutex():
@@ -128,6 +130,43 @@ def request_result_is_stale(request_signature, current_signature, threshold: flo
     return frame_difference(request_signature, current_signature) >= threshold
 
 
+def signature_after_change_check(
+    previous_signature, current_signature, force: bool,
+    difference: float, threshold: float,
+):
+    """Do not let sub-threshold typewriter steps move the change baseline."""
+    if previous_signature is not None and not force and difference < threshold:
+        return previous_signature
+    return current_signature
+
+
+def ocr_focus_for_request(
+    normalized_focus, image_width: int, image_height: int,
+    use_window_capture: bool, low_latency: bool, force: bool,
+):
+    """A manual/initial force capture must rescan the complete game window."""
+    if force or not use_window_capture or not low_latency:
+        return None
+    return pixel_focus_box(normalized_focus, image_width, image_height)
+
+
+def retain_previous_translation_on_empty(
+    running: bool, has_translation: bool, result
+) -> bool:
+    """Keep useful subtitles visible across brief VN transition frames."""
+    return running and has_translation and not bool(result.segments)
+
+
+def stale_text_result_can_be_shown(
+    result, elapsed_ms: int, local_ocr: bool, low_latency: bool
+) -> bool:
+    """Permit a short one-line lag instead of a blank realtime overlay."""
+    return bool(
+        local_ocr and low_latency and result.segments
+        and 0 <= elapsed_ms <= 4000
+    )
+
+
 def effective_image_dimension(configured: int, cost_saver: bool, low_latency: bool = False) -> int:
     if low_latency:
         return min(configured, 960)
@@ -193,7 +232,8 @@ def wait_for_stable_frame(capture, first_frame, threshold: float, sleep=time.sle
     """Wait briefly for typewriter text to settle before paying for OCR/API work."""
     frame = first_frame
     waited_ms = 0
-    stability_threshold = max(1.5, min(4.0, threshold * 0.25))
+    stable_polls = 0
+    stability_threshold = max(0.8, min(2.0, threshold * 0.12))
     for _ in range(STABILITY_MAX_POLLS):
         sleep(STABILITY_POLL_SECONDS)
         waited_ms += round(STABILITY_POLL_SECONDS * 1000)
@@ -201,7 +241,11 @@ def wait_for_stable_frame(capture, first_frame, threshold: float, sleep=time.sle
         difference = frame_difference(frame.signature, newer.signature)
         frame = newer
         if difference < stability_threshold:
-            break
+            stable_polls += 1
+            if stable_polls >= STABILITY_REQUIRED_POLLS:
+                break
+        else:
+            stable_polls = 0
     return frame, waited_ms
 
 
@@ -848,7 +892,10 @@ class ScreenLingoApp:
                 self.root.iconify()
                 self._restore_bound_game_focus()
                 if force:
-                    self.root.after(250, lambda: self.capture_once(force=True))
+                    self.root.after(
+                        AUTO_MINIMIZE_SETTLE_MS,
+                        lambda: self.capture_once(force=True),
+                    )
             else:
                 if force:
                     self.capture_once(force=True)
@@ -872,7 +919,10 @@ class ScreenLingoApp:
         if should_minimize and self.root.state() not in ("iconic", "withdrawn"):
             self.root.iconify()
             self._restore_bound_game_focus()
-            self.root.after(250, lambda: self.capture_once(force=True))
+            self.root.after(
+                AUTO_MINIMIZE_SETTLE_MS,
+                lambda: self.capture_once(force=True),
+            )
         else:
             self.capture_once(force=True)
 
@@ -926,11 +976,13 @@ class ScreenLingoApp:
                     continue
                 self._finish_skipped(difference)
             elif kind == "stale":
-                request_id, difference, stale_retry = payload
+                request_id, result, difference, stale_retry, elapsed_ms = payload
                 if request_id != self.request_generation:
                     self._finish_obsolete_request()
                     continue
-                self._finish_stale(difference, stale_retry)
+                self._finish_stale(
+                    result, difference, stale_retry, elapsed_ms
+                )
             elif kind == "connection_success":
                 self._finish_connection_success(*payload)
             elif kind == "connection_error":
@@ -1078,7 +1130,10 @@ class ScreenLingoApp:
                     capture_current_region, frame, c.change_threshold
                 )
                 difference = frame_difference(previous_signature, frame.signature)
-            self.last_signature = frame.signature
+            self.last_signature = signature_after_change_check(
+                previous_signature, frame.signature,
+                force, difference, c.change_threshold,
+            )
             if not force and difference < c.change_threshold:
                 self.worker_results.put(("skipped", (request_id, difference)))
                 return
@@ -1103,9 +1158,9 @@ class ScreenLingoApp:
                 with self.ocr_lock:
                     if self.ocr_engine is None:
                         self.ocr_engine = LocalOCREngine()
-                    focus_box = (
-                        pixel_focus_box(self.ocr_focus_box, frame.width, frame.height)
-                        if c.use_window_capture and c.low_latency else None
+                    focus_box = ocr_focus_for_request(
+                        self.ocr_focus_box, frame.width, frame.height,
+                        c.use_window_capture, c.low_latency, force,
                     )
                     ocr_lines, ocr_ms = self.ocr_engine.recognize(
                         frame.png, limit=4 if c.low_latency else 8,
@@ -1215,7 +1270,13 @@ class ScreenLingoApp:
             self.last_signature = current_frame.signature
             if request_result_is_stale(frame.signature, current_frame.signature, c.change_threshold):
                 self.worker_results.put(
-                    ("stale", (request_id, stale_difference, stale_retry))
+                    (
+                        "stale",
+                        (
+                            request_id, result, stale_difference,
+                            stale_retry, elapsed_ms,
+                        ),
+                    )
                 )
                 return
             self.worker_results.put(("success", (request_id, result, difference, False, elapsed_ms)))
@@ -1237,6 +1298,16 @@ class ScreenLingoApp:
         self.busy = False
         self.refresh_after_busy = False
         self.consecutive_failures = 0
+        if retain_previous_translation_on_empty(
+            self.running, self.has_translation, result
+        ):
+            self.last_result_empty = True
+            self._restore_overlay_after_capture()
+            self._set_status(
+                "当前为转场或暂未识别到正文 · 保留上一条译文并继续等待",
+                active=True,
+            )
+            return
         self.last_result = result
         self.last_result_empty = not bool(result.segments)
         self.has_translation = bool(result.segments)
@@ -1288,18 +1359,45 @@ class ScreenLingoApp:
         else:
             self._set_status(f"画面未变化 · 按 {CAPTURE_HOTKEY} 可强制重新识别 · 变化 {difference:.1f}")
 
-    def _finish_stale(self, difference: float, stale_retry: bool) -> None:
+    def _finish_stale(
+        self, result, difference: float, stale_retry: bool, elapsed_ms: int
+    ) -> None:
         self.busy = False
         self.refresh_after_busy = False
         self.stale_results_discarded += 1
-        self.overlay.hide()
-        self.last_result = None
-        self.has_translation = False
-        self.last_result_empty = False
-        self._set_status(
-            f"画面在翻译期间已更新，已丢弃过期译文 · 变化 {difference:.1f}",
-            active=True,
-        )
+        if stale_text_result_can_be_shown(
+            result, elapsed_ms,
+            self.config.local_ocr, self.config.low_latency,
+        ):
+            self.last_result = result
+            self.last_result_empty = False
+            self.has_translation = True
+            if getattr(result, "backend", "") == "本地 OCR + 文本翻译":
+                self.last_ocr_source = "\n".join(
+                    segment.source for segment in result.segments
+                )
+            if self.overlay_visible:
+                self.overlay.show_result(
+                    result, self.config.overlay_mode, self.config.font_size
+                )
+            else:
+                self.overlay.hide()
+            self._overlay_suppressed_for_capture = False
+            self._set_status(
+                f"画面已更新，先显示上一条译文并立即追赶 · "
+                f"总耗时 {elapsed_ms} ms · 变化 {difference:.1f}",
+                active=True,
+            )
+        else:
+            self._restore_overlay_after_capture()
+            retained = " · 已保留上一条译文" if self.has_translation else ""
+            if not self.has_translation:
+                self.overlay.hide()
+            self._set_status(
+                f"画面在翻译期间已更新，已跳过过期结果{retained} · "
+                f"变化 {difference:.1f}",
+                active=True,
+            )
         if self.running:
             self.last_request_at = 0.0
         elif stale_retry:

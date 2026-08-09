@@ -73,11 +73,49 @@ def pixel_focus_box(
     return left, top, right, bottom
 
 
-def select_active_lines(lines: tuple[OCRLine, ...], limit: int = 8) -> tuple[OCRLine, ...]:
-    """Keep similarly prominent lines; faded visual-novel history drops out."""
+def _looks_like_edge_hud(
+    line: OCRLine, image_width: int | None, image_height: int | None
+) -> bool:
+    """Identify short status labels in the extreme top-right game chrome.
+
+    Visual novels commonly leave labels such as auto/skip speed visible while
+    the dialogue itself changes or briefly disappears during a transition. If
+    that label becomes the only OCR result, an adaptive crop can otherwise
+    lock onto the HUD and stop seeing subsequent dialogue.
+    """
+    if not image_width or not image_height or image_width < 2 or image_height < 2:
+        return False
+    text = line.text.strip()
+    return (
+        0 < len(text) <= 48
+        and line.y <= image_height * 0.18
+        and line.x + line.width >= image_width * 0.78
+        and line.x >= image_width * 0.55
+        and line.width <= image_width * 0.42
+        and line.height <= image_height * 0.14
+    )
+
+
+def select_active_lines(
+    lines: tuple[OCRLine, ...],
+    limit: int = 8,
+    image_width: int | None = None,
+    image_height: int | None = None,
+) -> tuple[OCRLine, ...]:
+    """Keep prominent dialogue while rejecting transient edge HUD labels."""
     usable = tuple(line for line in lines if line.text.strip() and line.confidence >= 0.55)
     if not usable:
         return ()
+    content = tuple(
+        line for line in usable
+        if not _looks_like_edge_hud(line, image_width, image_height)
+    )
+    # A HUD-only transition frame is not dialogue. Returning no text makes a
+    # focused pass retry the full frame and, crucially, preserves the previous
+    # dialogue focus band instead of drifting permanently to the screen edge.
+    if not content:
+        return ()
+    usable = content
     best = max(line.visual_score for line in usable)
     # Downscaling a focused band slightly softens both current and historical
     # glyphs. A 0.78 ratio still keeps equally bright wrapped lines, while a
@@ -260,6 +298,9 @@ class LocalOCREngine:
                 ))
             except (IndexError, TypeError, ValueError):
                 continue
-        selected = select_active_lines(tuple(lines), limit=limit)
+        selected = select_active_lines(
+            tuple(lines), limit=limit,
+            image_width=full_width, image_height=full_height,
+        )
         elapsed_ms = round((time.perf_counter() - started) * 1000)
         return selected, elapsed_ms

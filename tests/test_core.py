@@ -48,8 +48,12 @@ from screenlingo.ui import (
     lru_put,
     normalize_ocr_text,
     ocr_text_is_jitter,
+    ocr_focus_for_request,
     request_result_is_stale,
+    retain_previous_translation_on_empty,
     restore_foreground_window,
+    signature_after_change_check,
+    stale_text_result_can_be_shown,
     ScreenLingoApp,
     startup_connection_warmup_allowed,
     wait_for_stable_frame,
@@ -116,14 +120,15 @@ class CaptureTests(unittest.TestCase):
         frames = iter((
             SimpleNamespace(signature=(255,) * 10),
             SimpleNamespace(signature=(255,) * 10),
+            SimpleNamespace(signature=(255,) * 10),
         ))
         sleeps = []
         frame, waited_ms = wait_for_stable_frame(
             lambda: next(frames), first, 12.0, sleep=lambda seconds: sleeps.append(seconds)
         )
         self.assertEqual(frame.signature, (255,) * 10)
-        self.assertEqual(waited_ms, 160)
-        self.assertEqual(len(sleeps), 2)
+        self.assertEqual(waited_ms, 240)
+        self.assertEqual(len(sleeps), 3)
 
     def test_png_encoding(self):
         raw = bytes([0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0])
@@ -147,16 +152,119 @@ class CaptureTests(unittest.TestCase):
     def test_localized_dialogue_change_beats_global_average(self):
         before = (0,) * 576
         after = (100,) * 5 + (0,) * 571
-        self.assertEqual(frame_difference(before, after), 20.0)
+        self.assertEqual(frame_difference(before, after), 25.0)
+
+    def test_distributed_thin_dialogue_change_reaches_default_threshold(self):
+        before = (0,) * 576
+        after = (37, 36, 27, 26, 25, 24, 22, 21, 20) + (0,) * 567
+        self.assertGreaterEqual(frame_difference(before, after), 12.0)
 
     def test_one_animated_outlier_stays_below_dialogue_threshold(self):
         before = (0,) * 576
         after = (180,) + (0,) * 575
-        self.assertEqual(frame_difference(before, after), 7.2)
+        self.assertEqual(frame_difference(before, after), 0.3125)
 
     def test_empty_result_waits_for_a_real_frame_change(self):
         self.assertIsNone(capture_decision(True, False, True, 1.7, 1.8))
         self.assertIs(capture_decision(True, False, True, 1.8, 1.8), False)
+
+    def test_typewriter_steps_do_not_move_the_change_detection_baseline(self):
+        baseline = (0,) * 8
+        partial = (4,) * 8
+        complete = (20,) * 8
+        kept = signature_after_change_check(
+            baseline, partial, False, difference=4.0, threshold=16.5
+        )
+        self.assertIs(kept, baseline)
+        accepted = signature_after_change_check(
+            kept, complete, False, difference=20.0, threshold=16.5
+        )
+        self.assertIs(accepted, complete)
+        self.assertIs(
+            signature_after_change_check(
+                baseline, partial, True, difference=4.0, threshold=16.5
+            ),
+            partial,
+        )
+
+    def test_forced_capture_resets_adaptive_ocr_to_the_full_window(self):
+        normalized = (0, 200, 1000, 700)
+        self.assertIsNone(
+            ocr_focus_for_request(normalized, 720, 405, True, True, True)
+        )
+        self.assertEqual(
+            ocr_focus_for_request(normalized, 720, 405, True, True, False),
+            (0, 81, 720, 284),
+        )
+
+    def test_realtime_transition_keeps_the_last_useful_translation(self):
+        empty = TranslationResult((), "English", "local_ocr")
+        self.assertTrue(retain_previous_translation_on_empty(True, True, empty))
+        self.assertFalse(retain_previous_translation_on_empty(False, True, empty))
+        self.assertFalse(retain_previous_translation_on_empty(True, False, empty))
+
+        previous = TranslationResult(
+            (Segment("old", "旧句", 0, 0, 1000, 100),),
+            "English", "local_ocr",
+        )
+        calls = []
+        app = SimpleNamespace(
+            busy=True,
+            refresh_after_busy=True,
+            consecutive_failures=1,
+            running=True,
+            has_translation=True,
+            last_result=previous,
+            last_result_empty=False,
+            _restore_overlay_after_capture=lambda: calls.append("restore"),
+            _set_status=lambda text, active: calls.append((text, active)),
+        )
+        ScreenLingoApp._finish_success(app, empty, 8.0, False, 120)
+        self.assertIs(app.last_result, previous)
+        self.assertTrue(app.has_translation)
+        self.assertTrue(app.last_result_empty)
+        self.assertIn("restore", calls)
+
+    def test_low_latency_ocr_can_show_a_recent_stale_line_while_catching_up(self):
+        result = TranslationResult(
+            (Segment("Give me a minute.", "让我清醒一下。", 0, 0, 1000, 100),),
+            "English", "local_ocr", backend="本地 OCR + 文本翻译",
+        )
+        self.assertTrue(stale_text_result_can_be_shown(result, 1400, True, True))
+        self.assertFalse(stale_text_result_can_be_shown(result, 5000, True, True))
+        self.assertFalse(stale_text_result_can_be_shown(result, 1400, False, True))
+
+        calls = []
+        app = SimpleNamespace(
+            busy=True,
+            refresh_after_busy=True,
+            stale_results_discarded=0,
+            config=SimpleNamespace(
+                local_ocr=True, low_latency=True,
+                overlay_mode="底部字幕", font_size=14,
+            ),
+            last_result=None,
+            last_result_empty=True,
+            has_translation=False,
+            last_ocr_source="",
+            overlay_visible=True,
+            overlay=SimpleNamespace(
+                show_result=lambda *args: calls.append("show"),
+                hide=lambda: calls.append("hide"),
+            ),
+            _overlay_suppressed_for_capture=True,
+            _restore_overlay_after_capture=lambda: calls.append("restore"),
+            _set_status=lambda text, active: calls.append((text, active)),
+            running=True,
+            last_request_at=99.0,
+            root=SimpleNamespace(after=lambda *args: calls.append(args)),
+        )
+        ScreenLingoApp._finish_stale(app, result, 12.0, True, 1400)
+        self.assertIs(app.last_result, result)
+        self.assertTrue(app.has_translation)
+        self.assertEqual(app.last_ocr_source, "Give me a minute.")
+        self.assertIn("show", calls)
+        self.assertEqual(app.last_request_at, 0.0)
 
     def test_model_selection_is_never_hidden_or_replaced(self):
         self.assertEqual(effective_visual_model("https://example.test/zen/go/v1", "kimi-k3"), "kimi-k3")
@@ -362,6 +470,34 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(
             [line.text for line in select_active_lines(softened_focus)],
             ["current"],
+        )
+
+    def test_local_ocr_rejects_top_right_hud_without_losing_dialogue(self):
+        hud = OCRLine("Auto Mode x1", 610, 12, 92, 18, 0.99, 240.0)
+        dialogue = OCRLine(
+            '"Senpai, are you awake?"', 90, 205, 300, 30, 0.99, 235.0
+        )
+        self.assertEqual(
+            select_active_lines(
+                (hud, dialogue), image_width=720, image_height=405
+            ),
+            (dialogue,),
+        )
+        self.assertEqual(
+            select_active_lines((hud,), image_width=720, image_height=405),
+            (),
+        )
+
+    def test_local_ocr_keeps_long_top_dialogue_that_is_not_hud_chrome(self):
+        dialogue = OCRLine(
+            "A long narration line can still begin near the top of the screen.",
+            120, 20, 480, 32, 0.99, 230.0,
+        )
+        self.assertEqual(
+            select_active_lines(
+                (dialogue,), image_width=720, image_height=405
+            ),
+            (dialogue,),
         )
 
     def test_rapidocr_3_and_legacy_results_share_one_adapter(self):
@@ -824,6 +960,25 @@ class TranslationTests(unittest.TestCase):
         self.assertEqual(
             result.segments[0].translation,
             "但除此之外的一切都被烧焦了……化为灰烬。",
+        )
+
+    def test_quality_gate_detects_a_long_final_clause_missing_its_lead(self):
+        source = (
+            "Making someone younger than me do all the work would be embarrassing, "
+            "and I feel bad for Sakura coming here so early in the morning."
+        )
+        incomplete = "而且樱花这么一大早就过来，我也觉得过意不去。"
+        self.assertIn(
+            "译文疑似遗漏分句",
+            translation_quality_issues(source, incomplete, "简体中文"),
+        )
+        complete = (
+            "让比我小的人干所有的活太丢人了，而且樱花这么一大早就过来，"
+            "我也觉得过意不去。"
+        )
+        self.assertNotIn(
+            "译文疑似遗漏分句",
+            translation_quality_issues(source, complete, "简体中文"),
         )
 
     def test_local_ocr_direct_path_finishes_model_only_ellipsis(self):
