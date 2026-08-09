@@ -54,6 +54,7 @@ RapidOCR 的检测和识别均使用 ONNX Runtime。库默认把 `intra_op_num_t
 
 - RapidOCR 3 的 intra-op 线程上限设为 `min(4, os.cpu_count())`，低核心机器不会创建超过可用逻辑处理器的工作线程。
 - inter-op 固定为 1；OCR 模型按顺序执行，无需让多个图算子同时争抢线程池。
+- 后台预热补齐绑定窗口常用的 720×405 完整画面形状，再预热裁剪文本带；同一标题页的首次完整窗口 OCR 由旧流程的 365～386 ms 降至 296～298 ms。继续增加多行预热只能再节省约 34 ms，却会增加启动期 CPU 工作，因此没有采用。
 - 旧版 `rapidocr_onnxruntime` 兼容路径保持不变。
 - 用户模型下拉框、完整 `/models` 列表和已保存模型选择均未改动。
 - `scripts/benchmark_ocr.py` 保留为可复现性能工具。
@@ -63,7 +64,7 @@ RapidOCR 的检测和识别均使用 ONNX Runtime。库默认把 `intra_op_num_t
 
 ```text
 .venv\Scripts\python.exe -m unittest discover -s tests
-Ran 64 tests
+Ran 65 tests
 OK
 
 .venv\Scripts\python.exe -m compileall -q screenlingo scripts tests
@@ -73,7 +74,7 @@ git diff --check
 PASS
 ```
 
-新增回归覆盖线程预算与实际传给 RapidOCR 的 ONNX Runtime 参数。离线保存截图还完成了两次端到端 OCR 冒烟测试，均未调用 API。
+新增回归覆盖线程预算、实际传给 RapidOCR 的 ONNX Runtime 参数，以及窄字幕条/完整窗口/裁剪文本带三种预热形状。离线保存截图还完成了两次端到端 OCR 冒烟测试，均未调用 API。
 
 ## 发布前仍需完成
 

@@ -173,11 +173,12 @@ class LocalOCREngine:
         ok, encoded = self.cv2.imencode(".png", image)
         if ok:
             self.recognize(encoded.tobytes(), limit=1)
-        # Warm the adaptive path too. ONNX has a visible first-run penalty when
-        # switching from a full frame to a short VN dialogue band.
-        focused_image = self.np.full((405, 720, 3), 64, dtype=self.np.uint8)
+        # Warm the bound-window shape and adaptive path too. ONNX has a visible
+        # first-run penalty when switching from a short manual region to a full
+        # 720 x 405 client area, and another when moving to a cropped VN band.
+        window_image = self.np.full((405, 720, 3), 64, dtype=self.np.uint8)
         self.cv2.putText(
-            focused_image,
+            window_image,
             "That was ten years ago.",
             (36, 105),
             self.cv2.FONT_HERSHEY_SIMPLEX,
@@ -186,10 +187,11 @@ class LocalOCREngine:
             2,
             self.cv2.LINE_AA,
         )
-        ok, focused_encoded = self.cv2.imencode(".png", focused_image)
+        ok, window_encoded = self.cv2.imencode(".png", window_image)
         if ok:
+            self.recognize(window_encoded.tobytes(), limit=1)
             self.recognize(
-                focused_encoded.tobytes(), limit=1,
+                window_encoded.tobytes(), limit=1,
                 focus_box=(0, 20, 720, 220),
             )
 

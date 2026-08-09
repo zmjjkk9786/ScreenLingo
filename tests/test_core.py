@@ -358,6 +358,22 @@ class CaptureTests(unittest.TestCase):
             params["EngineConfig.onnxruntime.inter_op_num_threads"], 1
         )
 
+    def test_local_ocr_warmup_covers_strip_full_window_and_focus_shapes(self):
+        import cv2
+        import numpy as np
+
+        calls = []
+        engine = LocalOCREngine.__new__(LocalOCREngine)
+        engine.cv2 = cv2
+        engine.np = np
+        engine.recognize = lambda png, limit=8, focus_box=None: (
+            calls.append((len(png), limit, focus_box)) or (),
+            0,
+        )
+        engine.warm_up()
+        self.assertEqual(len(calls), 3)
+        self.assertEqual([call[2] for call in calls], [None, None, (0, 20, 720, 220)])
+
     def test_focused_ocr_retries_full_frame_on_miss_or_stale_text(self):
         line = OCRLine("That was ten years ago.", 0, 20, 200, 30, 0.98, 30.0)
         self.assertTrue(focused_ocr_needs_full_scan((), "old", 8.0, 4.0))
