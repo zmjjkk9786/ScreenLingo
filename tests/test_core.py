@@ -49,7 +49,9 @@ from screenlingo.ui import (
     normalize_ocr_text,
     ocr_text_is_jitter,
     request_result_is_stale,
+    restore_foreground_window,
     ScreenLingoApp,
+    startup_connection_warmup_allowed,
     wait_for_stable_frame,
 )
 
@@ -160,6 +162,55 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(effective_visual_model("https://example.test/zen/go/v1", "kimi-k3"), "kimi-k3")
         self.assertEqual(effective_visual_model("https://example.test/zen/go/v1", " qwen3.6-plus "), "qwen3.6-plus")
         self.assertEqual(effective_visual_model("https://example.test/v1", "kimi-k3"), "kimi-k3")
+
+    def test_startup_connection_warmup_requires_saved_direct_credentials(self):
+        self.assertTrue(startup_connection_warmup_allowed(
+            "secret", False, "直连（忽略系统代理）"
+        ))
+        self.assertFalse(startup_connection_warmup_allowed(
+            "", False, "直连（忽略系统代理）"
+        ))
+        self.assertFalse(startup_connection_warmup_allowed(
+            "secret", True, "直连（忽略系统代理）"
+        ))
+        self.assertFalse(startup_connection_warmup_allowed(
+            "secret", False, "自动（代理失败后直连）"
+        ))
+
+    def test_bound_game_focus_restores_minimized_target(self):
+        calls = []
+        user32 = SimpleNamespace(
+            IsWindow=lambda hwnd: hwnd == 42,
+            IsIconic=lambda hwnd: True,
+            ShowWindow=lambda hwnd, mode: calls.append(("show", hwnd, mode)),
+            SetForegroundWindow=lambda hwnd: calls.append(("focus", hwnd)) or 1,
+        )
+        self.assertFalse(restore_foreground_window(0, user32))
+        self.assertFalse(restore_foreground_window(41, user32))
+        self.assertTrue(restore_foreground_window(42, user32))
+        self.assertEqual(calls, [("show", 42, 9), ("focus", 42)])
+
+    def test_restoring_control_panel_pauses_realtime_capture(self):
+        calls = []
+        root = SimpleNamespace()
+        app = SimpleNamespace(
+            root=root,
+            running=True,
+            request_generation=3,
+            refresh_after_busy=True,
+            start_button=SimpleNamespace(
+                configure=lambda **values: calls.append(values["text"])
+            ),
+            _set_status=lambda text, active=None: calls.append((text, active)),
+        )
+        ScreenLingoApp._pause_if_control_panel_restored(
+            app, SimpleNamespace(widget=root)
+        )
+        self.assertFalse(app.running)
+        self.assertEqual(app.request_generation, 4)
+        self.assertFalse(app.refresh_after_busy)
+        self.assertIn("开始实时翻译", calls[0])
+        self.assertIn("自动暂停", calls[1][0])
 
     def test_slow_request_result_is_discarded_after_dialogue_changes(self):
         before = (0,) * 576

@@ -30,6 +30,7 @@ from .translator import MockTranslator, Segment, TranslationResult, VisionTransl
 
 LANGUAGES = ("English", "简体中文", "繁體中文", "日本語", "한국어", "Español", "Français", "Deutsch", "Português")
 NETWORK_MODES = ("自动（代理失败后直连）", "直连（忽略系统代理）", "手动代理")
+DIRECT_NETWORK_MODE = "直连（忽略系统代理）"
 ERROR_ALREADY_EXISTS = 183
 INSTANCE_MUTEX_NAME = "Local\\ScreenLingo.SingleInstance.v1"
 CACHE_LIMIT = 32
@@ -40,6 +41,7 @@ OVERLAY_HOTKEY = "F11"
 MAX_AUTOMATIC_FAILURES = 2
 STABILITY_POLL_SECONDS = 0.08
 STABILITY_MAX_POLLS = 3
+STARTUP_CONNECTION_TIMEOUT = 5.0
 
 
 def acquire_instance_mutex():
@@ -101,6 +103,25 @@ def effective_interval(requested: float, cost_saver: bool, low_latency: bool = F
 
 def force_on_realtime_start(has_translation: bool, last_signature) -> bool:
     return not has_translation or last_signature is None
+
+
+def startup_connection_warmup_allowed(
+    api_key: str, mock_mode: bool, network_mode: str
+) -> bool:
+    """Warm only a reusable direct connection when credentials are available."""
+    return bool(api_key.strip()) and not mock_mode and network_mode == DIRECT_NETWORK_MODE
+
+
+def restore_foreground_window(hwnd: int, user32=None) -> bool:
+    """Return focus to a validated bound game after the control panel minimizes."""
+    if not hwnd:
+        return False
+    api = user32 or ctypes.WinDLL("user32", use_last_error=True)
+    if not api.IsWindow(hwnd):
+        return False
+    if api.IsIconic(hwnd):
+        api.ShowWindow(hwnd, 9)  # SW_RESTORE
+    return bool(api.SetForegroundWindow(hwnd))
 
 
 def request_result_is_stale(request_signature, current_signature, threshold: float) -> bool:
@@ -292,6 +313,7 @@ class ScreenLingoApp:
         self.root.bind_all("<F8>", lambda _: self.toggle_running())
         self.root.bind_all("<F9>", lambda _: self.capture_now())
         self.root.bind_all("<F11>", lambda _: self.toggle_overlay_visibility())
+        self.root.bind("<Map>", self._pause_if_control_panel_restored, add="+")
         self.hotkeys.start()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.after(250, self._scheduler)
@@ -303,6 +325,17 @@ class ScreenLingoApp:
                 target=self._warm_local_ocr,
                 daemon=True,
                 name="screenlingo-ocr-warmup",
+            ).start()
+        if startup_connection_warmup_allowed(
+            self.current_api_key, self.config.mock_mode, self.config.network_mode
+        ):
+            # A /models request opens the reusable HTTPS connection and restores
+            # the complete selector before the first dialogue needs translation.
+            # It does not invoke a generation model or consume completion tokens.
+            threading.Thread(
+                target=self._warm_translator_connection,
+                daemon=True,
+                name="screenlingo-api-warmup",
             ).start()
         if self.needs_region_reselection:
             self._set_status("DPI 坐标已修复，请重新选择翻译区域", active=False)
@@ -318,11 +351,26 @@ class ScreenLingoApp:
         except Exception as exc:
             self.worker_results.put(("ocr_warmup_error", exc))
 
+    def _warm_translator_connection(self) -> None:
+        translator = None
+        try:
+            started = time.perf_counter()
+            translator = self._get_translator(timeout=STARTUP_CONNECTION_TIMEOUT)
+            models = translator.list_models()
+            elapsed_ms = round((time.perf_counter() - started) * 1000)
+            self.worker_results.put((
+                "connection_warmup_success",
+                (translator, models, elapsed_ms, translator.last_route),
+            ))
+        except Exception as exc:
+            self.worker_results.put(("connection_warmup_error", (translator, exc)))
+
     def _variables(self) -> None:
         c = self.config
         saved_api_key = c.load_saved_api_key()
         self._saved_api_key_value = saved_api_key
         self.api_key = tk.StringVar(value=api_key_from_environment() or saved_api_key)
+        self.current_api_key = self.api_key.get().strip()
         self.api_base = tk.StringVar(value=c.api_base)
         self.model = tk.StringVar(value=c.model)
         self.network_mode = tk.StringVar(value=c.network_mode)
@@ -696,6 +744,13 @@ class ScreenLingoApp:
             self._apply_region_to_overlay()
         return True
 
+    def _restore_bound_game_focus(self) -> bool:
+        if not self.config.use_window_capture:
+            return False
+        if not self._refresh_bound_window_region():
+            return False
+        return restore_foreground_window(self.bound_window_handle)
+
     def _region_selected(self, x: int, y: int, width: int, height: int) -> None:
         self.root.deiconify()
         self.needs_region_reselection = False
@@ -791,6 +846,7 @@ class ScreenLingoApp:
                 self.last_request_at = time.monotonic()
             if self.config.auto_minimize:
                 self.root.iconify()
+                self._restore_bound_game_focus()
                 if force:
                     self.root.after(250, lambda: self.capture_once(force=True))
             else:
@@ -815,6 +871,7 @@ class ScreenLingoApp:
             should_minimize = False
         if should_minimize and self.root.state() not in ("iconic", "withdrawn"):
             self.root.iconify()
+            self._restore_bound_game_focus()
             self.root.after(250, lambda: self.capture_once(force=True))
         else:
             self.capture_once(force=True)
@@ -831,6 +888,18 @@ class ScreenLingoApp:
         if decision is not None:
             self.capture_once(force=decision)
         self.root.after(200, self._scheduler)
+
+    def _pause_if_control_panel_restored(self, event) -> None:
+        if event.widget is not self.root or not self.running:
+            return
+        self.running = False
+        self.request_generation += 1
+        self.refresh_after_busy = False
+        self.start_button.configure(text=f"开始实时翻译  {TOGGLE_HOTKEY}")
+        self._set_status(
+            "控制面板已恢复，实时翻译自动暂停，避免面板遮挡游戏捕获",
+            active=None,
+        )
 
     def _drain_worker_results(self) -> None:
         while True:
@@ -866,6 +935,10 @@ class ScreenLingoApp:
                 self._finish_connection_success(*payload)
             elif kind == "connection_error":
                 self._finish_connection_error(payload)
+            elif kind == "connection_warmup_success":
+                self._finish_connection_warmup(*payload)
+            elif kind == "connection_warmup_error":
+                self._finish_connection_warmup_error(*payload)
             elif kind == "ocr_warmup_error":
                 if self.config.local_ocr:
                     self._set_status(
@@ -906,6 +979,32 @@ class ScreenLingoApp:
         self.connect_button.configure(state="normal", text="重新检测连接")
         self.api_connection.set(str(error))
         self._set_status("API 连接检测失败", active=False)
+
+    def _finish_connection_warmup(
+        self,
+        translator: VisionTranslator,
+        models: tuple[str, ...],
+        elapsed_ms: int,
+        route: str,
+    ) -> None:
+        with self.translator_lock:
+            if translator is not self.translator_client or self.connection_busy:
+                return
+        self.model_combo.configure(values=models)
+        self.api_connection.set(
+            f"后台连接已预热 · 已完整读取 {len(models)} 个模型 · {elapsed_ms} ms · 网络：{route}"
+        )
+
+    def _finish_connection_warmup_error(
+        self, translator: VisionTranslator | None, error: Exception
+    ) -> None:
+        with self.translator_lock:
+            if translator is not self.translator_client or self.connection_busy:
+                return
+        detail = " ".join(str(error).split())
+        if len(detail) > 120:
+            detail = detail[:117] + "..."
+        self.api_connection.set(f"后台预连接未完成，首次翻译时会重试：{detail}")
 
     def capture_once(self, force: bool = False, stale_retry: bool = True) -> None:
         if self.busy:
