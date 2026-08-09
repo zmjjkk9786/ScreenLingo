@@ -267,10 +267,15 @@ def frame_difference(before: tuple[int, ...] | None, after: tuple[int, ...]) -> 
         return 255.0
     differences = sorted((abs(a - b) for a, b in zip(before, after)), reverse=True)
     global_change = sum(differences) / max(1, len(differences))
-    # Dialogue replacement is a small but high-contrast change. The global mean alone
-    # misses it, while a short top-sample average still ignores one animated outlier.
-    localized_count = min(5, len(differences))
-    localized_change = sum(differences[:localized_count]) / localized_count * 0.2
+    # Dialogue replacement is a small but distributed high-contrast change. Ignore
+    # the strongest sample (often a blinking cursor or particle), then measure the
+    # next few tiles. This still catches thin VN glyphs without letting one animated
+    # pixel trigger an OCR/API request.
+    localized = differences[1:9]
+    localized_change = (
+        sum(localized) / len(localized) * 0.5
+        if localized else 0.0
+    )
     return max(global_change, localized_change)
 
 

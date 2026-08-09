@@ -38,12 +38,18 @@ _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 _ENGLISH_CLAUSE_BOUNDARY_RE = re.compile(
     r"(?:\.{2,}|[;:!?]|,\s+(?:but|and|so|yet|because)\b)", re.IGNORECASE
 )
+_ENGLISH_LEADING_CONNECTOR_RE = re.compile(
+    r"^(?:and|but|so|yet|because)\b", re.IGNORECASE
+)
 _ENGLISH_NEGATION_RE = re.compile(
     r"\b(?:no|not|never|neither|nor|nothing|nobody|nowhere|without|cannot|can't|couldn't|"
     r"didn't|doesn't|don't|hadn't|hasn't|haven't|isn't|mustn't|shouldn't|wasn't|weren't|won't|wouldn't)\b",
     re.IGNORECASE,
 )
 _CHINESE_NEGATION_MARKERS = tuple("不没无未莫非别") + ("无法", "毫无", "难以", "不再", "一无")
+_CHINESE_CONTINUATION_PREFIXES = (
+    "而且", "并且", "但是", "可是", "不过", "所以", "于是", "然后",
+)
 
 
 def translation_skill_rules(low_latency: bool) -> str:
@@ -103,6 +109,16 @@ def translation_quality_issues(source: str, translation: str, target_language: s
     ):
         minimum_cjk = max(4, (len(english_words) * 3 + 4) // 5)
         if len(_CJK_RE.findall(translation)) < minimum_cjk:
+            issues.append("译文疑似遗漏分句")
+        # If a source has a complete first clause but the Chinese output starts
+        # as though it were continuing an earlier sentence, the fast model has
+        # usually returned only the final clause. Character-count coverage alone
+        # misses this when that final clause happens to be fairly long.
+        visible_translation = translation.lstrip(" \t\r\n\"'“‘")
+        if (
+            not _ENGLISH_LEADING_CONNECTOR_RE.search(source)
+            and visible_translation.startswith(_CHINESE_CONTINUATION_PREFIXES)
+        ):
             issues.append("译文疑似遗漏分句")
 
     for number in _NUMBER_RE.findall(source):
